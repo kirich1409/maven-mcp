@@ -462,7 +462,7 @@ _FIXTURES = {
         "capabilityUnavailable": "invalid_response",
         "summary": {
             "total": 1, "upgradeable": 1, "vulnerable": 0,
-            "incomplete": 1, "incompleteChecks": 2, "disabledChecks": ["licenses"],
+            "incomplete": 1, "incompleteChecks": 2, "advisoriesWithoutDetails": 0, "disabledChecks": ["licenses"],
         },
     },
     "catalog_entry": {
@@ -811,8 +811,7 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
             "capabilityUnavailable": "truncated",
             "vulnerabilities": [{
                 "id": "GHSA-test",
-                "severity": "HIGH",
-                "fixedVersion": "1.2.4",
+                "detailsUnavailable": "cap",
                 "malicious": False,
             }],
         }]
@@ -844,6 +843,7 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
             out = self._dispatch("audit_project_dependencies", {"projectPath": root, "onlyIssues": True})
         self.assertEqual(out["summary"]["total"], 1)
         self.assertEqual(out["summary"]["incompleteChecks"], 2)
+        self.assertEqual(out["summary"]["advisoriesWithoutDetails"], 1)
         self.assertEqual(out["dependencies"][0]["vulnerabilities"][0]["id"], "GHSA-test")
 
     def test_catalog_entry(self):

@@ -83,7 +83,7 @@ Goal: one report on the dependencies the project already has. Available updates 
 
 Each dependency carries the pin (`currentVersion`, `currentLine`, `currentStability`) and the `candidates` set from `compare_dependency_versions` for that pin. It does not carry one `latestVersion` or one `upgradeType`. Vulnerability, license, and health fields describe `currentVersion`. They do not describe a candidate. The model queries a candidate's advisories only when it is about to name that candidate, through `get_dependency_vulnerabilities`. `onlyIssues` keeps findings (a vulnerability, license signal, error or non-empty `candidates`) and incomplete requested checks. Each affected row lists `incompleteChecks` drawn from `versions`, `vulnerabilities` and `licenses`. Missing pins, partial version listings, unavailable OSV and unknown licenses leave the corresponding requested checks incomplete. A deadline before OSV sets `capabilityUnavailable: "deadline"` on skipped pins. Report any results that did arrive.
 
-Both response modes summarize the full scanned set. `summary.incomplete` counts rows with at least one gap. `summary.incompleteChecks` counts individual gaps. `summary.disabledChecks` lists checks the caller excluded. With `onlyIssues: true`, `summary.withIssues` counts each retained row once and `summary.clean` counts the others. Clean covers only the requested checks. Do not add `upgradeable`, `vulnerable` and `incomplete` together because the same row can contribute to all three.
+Both response modes summarize the full scanned set. `summary.incomplete` counts rows with at least one gap. `summary.incompleteChecks` counts individual gaps. `summary.advisoriesWithoutDetails` counts findings with missing details, once per reported dependency and advisory. The same row can contribute to `vulnerable` and `incomplete`. `summary.disabledChecks` lists checks the caller excluded. With `onlyIssues: true`, `summary.withIssues` counts each retained row once and `summary.clean` counts the others. Clean covers only the requested checks. Do not add `upgradeable`, `vulnerable` and `incomplete` together because the same row can contribute to all three.
 
 ### `detect_dependency_conflicts`
 
@@ -114,6 +114,16 @@ Goal: known advisories for the pinned versions the caller names. A coordinate wi
 Returns `results[]` with `version`, `vulnerabilities[]`, and `vulnerabilityCount`. An empty list is evidence of no known advisory only for a row without `capabilityUnavailable`. OSV cannot guarantee safety.
 
 OSV must return exactly one result per input. Both `{}` and `{"vulns":[]}` are complete empty results. A malformed, short or oversized response sets `capabilityUnavailable: "invalid_response"` on the entire affected batch. Other batches keep their answers in input order. `offline` and `unreachable` indicate missing provider access. A row with `truncated` retains first-page findings but may have more. The top-level capability reports the first affected row. Check each row separately.
+
+Every OSV batch and advisory fetch shares the caller's deadline when one is set. Unsent rows have `capabilityUnavailable: "deadline"`. If OSV returned an ID but the server could not fetch its details, the finding keeps that ID and its malicious flag. Its `detailsUnavailable` explains the gap.
+
+| Value | Meaning |
+| --- | --- |
+| `cap` | The request reached the limit of 100 distinct advisory detail lookups. |
+| `deadline` | The request ran out of time. |
+| `provider` | The advisory lookup failed or returned unusable data. |
+
+Missing details leave the vulnerability check incomplete. Keep the finding in the report. Only a complete record without a line-matched fix supports saying the advisory reported no known fix for this version.
 
 When at least one advisory exists, `safeUpgrade` is the highest fixed version already present in those advisories, with `fixesAllKnown`. The model verifies it. The server does not pick it from the catalog.
 

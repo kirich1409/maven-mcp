@@ -141,6 +141,7 @@ One CVE, in this order. Same row as `/check-deps`. Do not paraphrase `summary`.
   `landed` is false, you may offer one retry with `substitution: "module"`.
   The server does not launch that second pair. Do not send it unless the user
   accepts. An accepted retry is a new preview, not an edit.
+- Keep IDs flagged `detailsUnavailable`. A cap, deadline or failed provider leaves advisory details incomplete. Report the reason and avoid inferring that no fix exists.
 - An empty OSV list is not verified-clean. Unchanged transitives were not queried.
 - License rows are heuristic signals, not legal advice. Only changed coordinates
   are licensed. On the Gradle path, license metadata is not taken from the
