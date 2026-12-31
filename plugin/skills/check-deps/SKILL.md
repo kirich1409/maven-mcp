@@ -151,8 +151,9 @@ confirmed. Pass `projectPath` when the project is not the working directory. Lea
    line for each dropped row, name the coordinate, and do not send it. Do not later
    describe that line as `advisory: none`.
 
-   Always drop a Gradle plugin marker: `artifactId` ends with `.gradle.plugin` and
-   `groupId` is that plugin id.
+   Keep Gradle plugin markers (`{id}:{id}.gradle.plugin`) in the preview with their
+   original pins. The following classpath filters apply only to ordinary libraries.
+   Plugin implementations are compared separately on their published POMs.
 
    **Gradle configuration names** (`gradlew` exists). The `runtimeClasspath` predicate
    applies only here. Also drop a row when no `usages[].configuration` is a production
@@ -180,20 +181,20 @@ confirmed. Pass `projectPath` when the project is not the working directory. Lea
    Do not print `implementation` or `runtimeOnly` as `not closure-checked`. Do not
    send a dropped row, and do not later call it `none`.
 
-   If no library upgrade remains, do not call. Print the not-closure-checked lines
+   If no upgrade remains, do not call. Print the not-closure-checked lines
    only. An empty `upgrades` list is rejected; do not quote that error as `unknown`.
 
 2. **No `gradlew`** (Maven project, or Gradle files without a wrapper). Do not call
    the tool once per coordinate. `auto` would select the POM graph.
-   - Exactly one library upgrade left: one call with `graphSource: "pom"`.
+   - For exactly one library or marker upgrade, call once with `graphSource: "pom"`.
    - More than one: say "a batch closure needs a Gradle wrapper" and do not call.
    - If that audit row has `isPlatform` or `managedBy`, add the BOM caveat on this
      call. The server has no `isPlatform` input; do not pass one. An empty
      POM-subset diff is not "no coordinate change" for a platform or a managed
      row: ranges, profiles, and the consumer's `dependencyManagement` are not applied.
 
-3. **`gradlew` exists and at least one library upgrade remains.** One call. Omit
-   `graphSource` (`auto`). At most 20 library upgrades. The server rejects a longer
+3. **`gradlew` exists and at least one upgrade remains.** One call. Omit
+   `graphSource` (`auto`). At most 20 upgrades including markers. The server rejects a longer
    list; it does not truncate. If more than 20 remain, send rows whose candidate `distance` is `major` first, then rows whose direct audit entry already has
    `vulnerabilities`. Say the rest were `not closure-checked`. Do not loop.
 
@@ -201,6 +202,12 @@ confirmed. Pass `projectPath` when the project is not the working directory. Lea
    and every `not closure-checked` line from the split. Then the block for `advisory`.
    Do not re-rank. A decision row is specified under [Decision row](#decision-row).
    Do not paraphrase a CVE `summary`. Skip a field only when the payload omitted it.
+
+   For plugin rows, show `fromResolvedImplementation` and `resolvedImplementation`
+   beside the marker. Tag transitive findings with `pluginMarker` when present.
+   Versions on the implementation can differ from the build's marker pins.
+   Report an unknown `implementationStatus` or `error` as a gap in that preview
+   and keep the other comparisons.
 
    The upgraded coordinate is not in `vulnerabilities.introduced` / `remaining` /
    `fixed`. Its introduced, remaining, and fixed rows are `targets[].vulnerabilityDelta`;

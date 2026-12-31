@@ -25,18 +25,17 @@ rejects more than one upgrade. `includeLicenses` defaults to true.
 
 ## Steps
 
-1. Pass the library upgrades the user named (`groupId`, `artifactId`,
+1. Pass the library and plugin marker upgrades the user named (`groupId`, `artifactId`,
    `fromVersion`, `toVersion`) and `projectPath` when the project is not the
    working directory. Leave `graphSource` unset unless the user asked for
    `gradle` or `pom`. Do not call the tool once per coordinate.
 
 2. If the selection would be the POM graph and the user named more than one upgrade,
    say "a batch closure needs a Gradle wrapper" and do not call. Do not loop one
-   call per coordinate. The confirm-step split lives in `/check-deps`: markers; the
-   `runtimeClasspath` predicate only for Gradle configuration names; without a
-   wrapper, Maven `implementation` and `runtimeOnly` stay (drop test scopes and
-   `compileOnly` / `provided`); the 20-upgrade cap; no call when nothing remains.
-   Do not invent a second split.
+   call per coordinate. Follow the confirm-step split in `/check-deps`. Keep plugin
+   markers. Apply the `runtimeClasspath` predicate only to ordinary Gradle libraries.
+   Without a wrapper, Maven `implementation` and `runtimeOnly` stay. Drop test scopes
+   and `compileOnly` / `provided`. Respect the 20-upgrade cap and skip empty requests.
 
 3. Render with the same decision row as `/check-deps`. Lead with `advisory`,
    `graphSource`, `diffReliable`, and any `not closure-checked` line you already
@@ -101,8 +100,13 @@ rejects more than one upgrade. `includeLicenses` defaults to true.
    separately. When verification is incomplete, show any available
    `reason` and do not name a version.
 
-4. A plugin-marker upgrade comes back as `advisory: unknown` with
-   `error: "plugin marker; closure not compared"`. Do not treat that as `none`.
+4. Keep the marker's `fromVersion` and `toVersion` in the report and show the actual
+   `fromResolvedImplementation` and `resolvedImplementation`. These can differ in name
+   or version. Each marker comparison uses an isolated implementation POM graph even
+   with a wrapper. In a mixed batch, keep transitive rows tagged `pluginMarker`
+   separate from the application's runtime classpath. If `implementationStatus` is
+   `unknown` or the row has an `error`, report the gap alongside successful previews.
+   Do not infer safety from an empty list or substitute an implementation pin in the build.
 
 ## Decision row
 

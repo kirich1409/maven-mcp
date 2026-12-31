@@ -330,7 +330,8 @@ class DepsdevClosureTest(unittest.TestCase):
                 upgrade = dict(marker)
                 upgrade["fromVersion"] = fr
                 upgrade["toVersion"] = to
-                with unittest.mock.patch.object(server, "resolve_pom_graph") as fetch, \
+                with unittest.mock.patch.object(server, "fetch_pom", return_value=None), \
+                        unittest.mock.patch.object(server, "resolve_pom_graph") as fetch, \
                         unittest.mock.patch.object(server, "query_osv_batch") as osv:
                     out = server.compare_upgrade_closure(_args(upgrade))
                 fetch.assert_not_called()
@@ -338,8 +339,9 @@ class DepsdevClosureTest(unittest.TestCase):
                 self.assertEqual(out["graphSource"], "pom")
                 self.assertEqual(out["advisory"], "unknown")
                 self.assertNotEqual(out["advisory"], "none")
-                self.assertEqual(out["upgrades"][0]["error"], "plugin marker; closure not compared")
-                self.assertEqual(out["targets"], [])
+                self.assertEqual(out["upgrades"][0]["implementationStatus"], "unknown")
+                self.assertEqual(out["targets"][0]["capabilityUnavailable"], "plugin_marker_unresolved")
+                self.assertNotIn("vulnerabilities", out["targets"][0])
                 self.assertEqual(out["dependencies"]["added"], [])
                 self.assertTrue(out["notes"])
 

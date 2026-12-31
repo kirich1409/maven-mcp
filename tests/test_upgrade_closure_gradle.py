@@ -35,7 +35,7 @@ def _args(upgrades, **extra):
     return payload
 
 
-def _clean_osv(deps):
+def _clean_osv(deps, deadline=None):
     return [
         {
             "groupId": dep["groupId"],
@@ -182,6 +182,7 @@ class GradleClosureMockTest(unittest.TestCase):
         with contextlib.ExitStack() as stack:
             stack.enter_context(unittest.mock.patch.object(server, "_gradle_run", spy))
             stack.enter_context(unittest.mock.patch.object(server, "query_osv_batch", _clean_osv))
+            stack.enter_context(unittest.mock.patch.object(server, "fetch_pom", return_value=None))
             deps = stack.enter_context(
                 unittest.mock.patch.object(server, "fetch_depsdev_dependencies"),
             )
@@ -386,17 +387,19 @@ class GradleClosureMockTest(unittest.TestCase):
             group_id="com.example.plugin",
             artifact_id="com.example.plugin.gradle.plugin",
         )
-        with unittest.mock.patch.object(server, "_gradle_run") as run:
+        with unittest.mock.patch.object(server, "fetch_pom", return_value=None), \
+                unittest.mock.patch.object(server, "_gradle_run") as run:
             out = server.compare_upgrade_closure(_args(
                 [marker],
                 projectPath=self._wrapper_project(),
                 graphSource="gradle",
             ))
         run.assert_not_called()
-        self.assertEqual(out["graphSource"], "gradle")
+        self.assertEqual(out["graphSource"], "pom")
         self.assertEqual(out["advisory"], "unknown")
-        self.assertEqual(out["upgrades"][0]["error"], "plugin marker; closure not compared")
-        self.assertEqual(out["targets"], [])
+        self.assertEqual(out["upgrades"][0]["implementationStatus"], "unknown")
+        self.assertEqual(out["targets"][0]["capabilityUnavailable"], "plugin_marker_unresolved")
+        self.assertNotIn("vulnerabilities", out["targets"][0])
 
     def test_marker_does_not_drop_the_library(self):
         def respond(payload):
@@ -417,10 +420,11 @@ class GradleClosureMockTest(unittest.TestCase):
         self.assertEqual(len(spy.calls), 2)
         self.assertEqual(len(spy.payloads[0]["upgrades"]), 1)
         self.assertEqual(spy.payloads[0]["upgrades"][0]["artifactId"], "lib")
-        self.assertEqual(out["upgrades"][0]["error"], "plugin marker; closure not compared")
+        self.assertEqual(out["upgrades"][0]["implementationStatus"], "unknown")
         self.assertNotIn("error", out["upgrades"][1])
-        self.assertEqual(out["targets"][0]["artifactId"], "lib")
-        self.assertTrue(out["targets"][0]["landed"])
+        self.assertEqual(out["targets"][0]["implementationStatus"], "unknown")
+        self.assertEqual(out["targets"][1]["artifactId"], "lib")
+        self.assertTrue(out["targets"][1]["landed"])
 
     def test_module_substitution_is_opt_in(self):
         def respond(payload):

@@ -38,6 +38,7 @@ If `observedAt` is present, report the cached observation time. Use the row time
    - Keep candidate `source.repository` and `source.alsoFoundIn` separate from the dependency’s build-file `source`. Mention `connectsThrough` if it differs. When `connectable: false`, keep the version visible and ask before any build edit. Never add a repository.
    - Vulnerabilities section for any entry with non-empty `vulnerabilities[]`, sorted by
      severity; call out `malicious: true` findings first.
+   - For a Gradle plugin, keep the marker's version candidates separate from findings on `resolvedImplementation`. Report `implementationStatus: "unknown"` as an incomplete plugin check even if the vulnerability list is empty.
    - When `includeLicenses` was set, a `licenses` section (`summary.byCategory`,
      `uniqueSpdxIds`, `hasProprietaryOrCopyleft`) plus `newLicenseCategories` — categories
      that appear exactly once in the scanned set (e.g. one AGPL dependency in an otherwise

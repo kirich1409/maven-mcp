@@ -101,8 +101,9 @@ State when relevant:
 
 - Test / build / annotation-processor configurations excluded by default.
 - Direct Gradle-resolved coordinates only — not the full transitive closure.
-- OSV coverage for unresolved Gradle plugin markers is limited; the MCP tool resolves
-  markers to implementation GAVs when possible.
+- Gradle plugin findings apply to `resolvedImplementation`. Show the original marker pin
+  alongside the actual implementation GAV. With `implementationStatus: "unknown"`, the
+  plugin was skipped. Report it as unverified, including in an issues-only audit.
 - Composite builds via `includeBuild` may be incomplete.
 - Versions come from Gradle resolution (`resolvedBy: "gradle"`), not build-file text parsing.
 
@@ -116,8 +117,8 @@ ECOSYSTEM interval that contains the queried version on the affected entry whose
 `package.ecosystem` is `Maven` and whose `package.name` is `groupId:artifactId`. Do not take the first ECOSYSTEM `fixed`. `fixed` is exclusive. `last_affected` is inclusive and
 is not a fix. `limit` is not a fix. If the containing interval has no `fixed`, omit
 `fixedVersion`. Do not borrow a fix from another line of the same package or from a
-different package. Note that plugin-marker resolution and project-repo awareness are
-skipped on this path.
+different package. Skip plugin markers on this fallback and list them as unverified.
+The fallback has no project repository awareness.
 
 ## Language
 

@@ -667,7 +667,7 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
         responses = [payload, *other_responses]
         for sample in responses:
             validate_against_schema(sample, tool["outputSchema"])
-        observed = _observed_shape(responses) if other_responses else payload
+        observed = _observed_shape(responses)
         _assert_schema_properties_subset(observed, tool["outputSchema"])
         return payload
 
@@ -833,6 +833,17 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
             "created_at": "2012-01-01T00:00:00Z",
             "license": {"spdx_id": "Apache-2.0"},
         }
+        marker_pom = (
+            b"<project><dependencies><dependency>"
+            b"<groupId>com.squareup.okhttp3</groupId><artifactId>okhttp</artifactId>"
+            b"<version>4.12.0</version></dependency></dependencies></project>"
+        )
+        for plugin, status in (("example", 200), ("missing", 404)):
+            server._file_cache.set(
+                server._pom_url(server.GRADLE_PLUGIN_PORTAL_URL, plugin, plugin + ".gradle.plugin", "1"),
+                status, marker_pom if status == 200 else b"",
+            )
+
         with temp_project({}) as root, unittest.mock.patch.object(
             server, "fetch_metadata", return_value=metadata
         ), unittest.mock.patch.object(
@@ -856,11 +867,17 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
                 200, pom.encode(),
             )
             out = self._dispatch("get_dependency_health", {
-                "dependencies": [{"groupId": "com.squareup.okhttp3", "artifactId": "okhttp", "version": "4.12.0"}],
+                "dependencies": [
+                    {"groupId": "com.squareup.okhttp3", "artifactId": "okhttp", "version": "4.12.0"},
+                    {"groupId": "example", "artifactId": "example.gradle.plugin", "version": "1"},
+                    {"groupId": "missing", "artifactId": "missing.gradle.plugin", "version": "1"},
+                ],
                 "projectPath": root,
             })
         self.assertEqual(out["results"][0]["github"]["stars"], 10)
         self.assertEqual(out["results"][0]["scorecard"]["generatedBy"], "OpenSSF")
+        self.assertEqual(out["results"][1]["resolvedImplementation"]["version"], "4.12.0")
+        self.assertEqual(out["results"][2]["implementationStatus"], "unknown")
 
     def test_audit_project_dependencies(self):
         gradle = self._gradle_response(server.handle_audit_project_dependencies)
@@ -875,7 +892,9 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
             "<groupId>com.example</groupId><artifactId>lib</artifactId>"
             "<version>1.2.3</version></dependency></dependencies></dependencyManagement>"
             "<dependencies><dependency><groupId>com.example</groupId><artifactId>lib</artifactId>"
-            "</dependency></dependencies></project>"
+            "</dependency>"
+            "<dependency><groupId>example</groupId><artifactId>example.gradle.plugin</artifactId>"
+            "<version>1.2.3</version></dependency></dependencies></project>"
         )
         osv = [{
             "capabilityUnavailable": "truncated",
@@ -884,7 +903,7 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
                 "detailsUnavailable": "cap",
                 "malicious": False,
             }],
-        }]
+        }, {"vulnerabilities": []}]
         # Declared 401 plus a Central-only newer version. Relocation is read
         # from the Central POM. There is no single selected version, so the
         # item carries repositoryErrors, warnings, and relocatedTo.
@@ -899,13 +918,23 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
             http_error("https://nexus.example.com/m2", 401, "Unauthorized"),
             (200, relocation),
         ]
+        library_request = mock_urlopen(responses)
+
+        def audit_request(request, *args, **kwargs):
+            if ".gradle.plugin/" not in request.full_url:
+                return library_request(request, *args, **kwargs)
+            if request.full_url.endswith("maven-metadata.xml"):
+                return mock_urlopen((200, _metadata_xml(["1.2.3", "1.3.0"])))(request)
+            marker = (
+                b"<project><dependencies><dependency><groupId>example</groupId>"
+                b"<artifactId>impl</artifactId><version>8</version></dependency></dependencies></project>"
+            )
+            return mock_urlopen((200, marker))(request)
+
         with temp_project({"pom.xml": pom}) as root, unittest.mock.patch.dict(
             os.environ, {"MAVEN_MCP_PUBLIC_FALLBACK": "on"}
         ), unittest.mock.patch(
-            "urllib.request.urlopen",
-            side_effect=mock_urlopen(responses),
-        ), unittest.mock.patch.object(
-            server, "resolve_plugin_marker_implementation", return_value=None
+            "urllib.request.urlopen", side_effect=audit_request,
         ), unittest.mock.patch.object(
             server, "query_osv_batch", return_value=osv
         ):
@@ -914,7 +943,8 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
                 200, _metadata_xml(["1.2.3", "1.3.0"]),
             )
             out = self._dispatch("audit_project_dependencies", {"projectPath": root, "onlyIssues": True}, other_responses=[gradle])
-        self.assertEqual(out["summary"]["total"], 1)
+        self.assertEqual(out["summary"]["total"], 2)
+        self.assertEqual(out["dependencies"][1]["resolvedImplementation"]["version"], "8")
         self.assertEqual(out["summary"]["incompleteChecks"], 2)
         self.assertEqual(out["summary"]["advisoriesWithoutDetails"], 1)
         self.assertEqual(out["dependencies"][0]["vulnerabilities"][0]["id"], "GHSA-test")

@@ -34,6 +34,10 @@ With only two hypothetical variants the response would include
 
 Use the names in `availableLines`. A successful default lookup on this catalog omits `latestVersion`. Unknown qualifiers omit `stability`. Bulk lookup still uses stable releases only.
 
+## Gradle plugin markers
+
+Keep sending the marker GAV in vulnerability, health and upgrade requests. Check `implementationStatus` before interpreting empty data. An unreadable marker now reports `unknown`. Include markers in closure previews and read `fromResolvedImplementation` and `resolvedImplementation` for the endpoints. Their versions are implementation pins. Continue editing the original marker version in the build. See [the closure contract](tool-contract.md#compare_upgrade_closure) for mixed batches.
+
 ## Vulnerability fix candidates
 
 In 1.1.0, `safeUpgrade.fixesAllKnown` could be true from fixed-version boundaries alone. In 2.0.0, an inferred boundary has `verification: "inferred"` and `fixesAllKnown: false`. For an exact check, pass `verifySafeUpgrade: true` to `get_dependency_vulnerabilities` with the original pins and project path. Require `verification: "checked"` and `fixesAllKnown: true` before reporting no known advisories at that version. See [the OSV contract](tool-contract.md#get_dependency_vulnerabilities) for remaining and new findings, publication and incomplete checks.

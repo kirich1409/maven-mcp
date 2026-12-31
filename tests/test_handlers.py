@@ -971,12 +971,11 @@ class TestGetDependencyVulnerabilities(unittest.TestCase):
     def test_resolution_context_failure_degrades_gracefully(self):
         # A marker-shaped request whose resolution-context construction fails
         # (e.g. an unreadable/malformed build file) must not raise — the marker
-        # is treated as unresolved and queried against OSV as-is.
-        osv = {"results": [{"vulns": []}]}
+        # is unknown. A marker by itself would yield a misleading empty OSV result.
         with unittest.mock.patch(
             "server.discover_repositories", side_effect=OSError("malformed build file"),
         ):
-            with _patch_urlopen([(200, _json(osv))]) as m:
+            with _patch_urlopen([]) as m:
                 out = server.handle_get_dependency_vulnerabilities({
                     "dependencies": [
                         {
@@ -988,7 +987,10 @@ class TestGetDependencyVulnerabilities(unittest.TestCase):
                 })
         result = out["results"][0]
         self.assertNotIn("resolvedImplementation", result)
-        self.assertEqual(m.call_count, 1)  # only the OSV POST, no POM fetch attempted
+        m.assert_not_called()
+        self.assertEqual(result["implementationStatus"], "unknown")
+        self.assertEqual(result["capabilityUnavailable"], "plugin_marker_unresolved")
+        self.assertTrue(out["partial"])
         self.assertEqual(result["vulnerabilityCount"], 0)
 
     def test_safe_upgrade_synthesized_from_single_fixed_version(self):

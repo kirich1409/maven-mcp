@@ -4323,6 +4323,7 @@ def resolve_pom_graph(
     ctx: "ResolutionContext",
     *,
     deadline: Optional[float] = None,
+    node_limit: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Transitive graph of one Maven GAV from published POMs.
 
@@ -4338,10 +4339,11 @@ def resolve_pom_graph(
     before the next POM load, keeps nodes already collected, and sets
     ``partial`` with the shared deadline note. ``truncated`` stays the node
     cap. An abandoned root fetch is an empty partial graph, not a POM miss.
+    Multiple plugin comparisons can share the cap via ``node_limit``.
     """
     try:
         return _resolve_pom_graph_impl(
-            group_id, artifact_id, version, ctx, deadline=deadline,
+            group_id, artifact_id, version, ctx, deadline=deadline, node_limit=node_limit,
         )
     except Exception as exc:
         out = _empty_pom_graph()
@@ -4363,7 +4365,9 @@ def _resolve_pom_graph_impl(
     ctx: "ResolutionContext",
     *,
     deadline: Optional[float] = None,
+    node_limit: Optional[int] = None,
 ) -> Dict[str, Any]:
+    node_cap = min(MAX_TRANSITIVE_GRAPH_NODES, node_limit or MAX_TRANSITIVE_GRAPH_NODES)
     cache: Dict[Tuple[str, str, str], Optional[str]] = {}
     deadline_hit = False
 
@@ -4932,7 +4936,7 @@ def _resolve_pom_graph_impl(
             if defer_new:
                 fresh.extend(intros)
                 continue
-            if len(nodes) >= MAX_TRANSITIVE_GRAPH_NODES:
+            if len(nodes) >= node_cap:
                 truncated = True
                 partial = True
                 continue
@@ -5251,6 +5255,8 @@ def fetch_depsdev_licenses(
     group_id: str,
     artifact_id: str,
     version: str,
+    *,
+    deadline: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Fetch SPDX license strings for one GAV via deps.dev GetVersion (#289).
 
@@ -5272,9 +5278,12 @@ def fetch_depsdev_licenses(
         out["capabilityUnavailable"] = cap
         return out
     url = _depsdev_version_url(group_id, artifact_id, version)
+    timeout, bound = _external_request_limits(deadline)
+    if timeout <= 0:
+        return {**empty, "error": "License lookup reached the deadline", "capabilityUnavailable": "deadline"}
     try:
         status, body = http_get_cached(
-            url, TTL_DEPSDEV, timeout=HTTP_TIMEOUT_EXTERNAL
+            url, TTL_DEPSDEV, timeout=timeout, deadline_monotonic=bound,
         )
     except Exception as e:
         out = dict(empty)
@@ -6216,6 +6225,18 @@ def _attach_path(
     return length
 
 
+def _upgrade_endpoint(upgrade: Dict[str, Any], *, before: bool) -> Dict[str, str]:
+    """The actual GAV on one side, which can differ even in GA for plugins."""
+    implementation = upgrade.get("fromResolvedImplementation" if before else "resolvedImplementation")
+    if implementation:
+        return implementation
+    return {
+        "groupId": upgrade.get("groupId") or "",
+        "artifactId": upgrade.get("artifactId") or "",
+        "version": upgrade.get("fromVersion" if before else "toVersion") or "",
+    }
+
+
 def _diff_closure(
     before_side: Dict[str, Any],
     after_side: Dict[str, Any],
@@ -6243,19 +6264,20 @@ def _diff_closure(
     if not before_side.get("ok") or not after_side.get("ok"):
         return empty
 
-    exclude = set()
-    for upgrade in upgrades or []:
-        group_id = upgrade.get("groupId")
-        artifact_id = upgrade.get("artifactId")
-        if group_id and artifact_id:
-            exclude.add((group_id, artifact_id))
-
+    # A plugin may switch implementation coordinates. Exclude only the
+    # actual root on each side so an old GA retained transitively stays visible.
+    before_roots = [_upgrade_endpoint(u, before=True) for u in upgrades or []]
+    after_roots = [_upgrade_endpoint(u, before=False) for u in upgrades or []]
     before_graph = before_side.get("graph") or {"nodes": [], "edges": []}
     after_graph = after_side.get("graph") or {"nodes": [], "edges": []}
-    before_versions, before_usages = _ga_versions_and_usages(before_graph, exclude)
-    after_versions, after_usages = _ga_versions_and_usages(after_graph, exclude)
-    before_paths = _closure_paths(before_graph, upgrades, project_graph=project_graph)
-    after_paths = _closure_paths(after_graph, upgrades, project_graph=project_graph)
+    before_versions, before_usages = _ga_versions_and_usages(
+        before_graph, {(r["groupId"], r["artifactId"]) for r in before_roots},
+    )
+    after_versions, after_usages = _ga_versions_and_usages(
+        after_graph, {(r["groupId"], r["artifactId"]) for r in after_roots},
+    )
+    before_paths = _closure_paths(before_graph, before_roots, project_graph=project_graph)
+    after_paths = _closure_paths(after_graph, after_roots, project_graph=project_graph)
 
     added: List[Dict[str, Any]] = []
     changed: List[Dict[str, Any]] = []
@@ -6373,14 +6395,15 @@ def _select_delta_gavs(
         })
 
     if include_targets:
-        for upgrade in upgrades or []:
-            push(upgrade.get("groupId"), upgrade.get("artifactId"), upgrade.get("toVersion"))
-        for upgrade in upgrades or []:
-            push(upgrade.get("groupId"), upgrade.get("artifactId"), upgrade.get("fromVersion"))
+        for before in (False, True):
+            for upgrade in upgrades or []:
+                gav = _upgrade_endpoint(upgrade, before=before)
+                push(gav["groupId"], gav["artifactId"], gav["version"])
         for upgrade in upgrades or []:
             # The version Gradle selected can differ from toVersion (not landed).
             for version in upgrade.get("selectedVersions") or []:
                 push(upgrade.get("groupId"), upgrade.get("artifactId"), version)
+    target_keys = {(g["groupId"], g["artifactId"], g["version"]) for g in ordered}
     for group_id, artifact_id, version, _kind in _ordered_license_gavs(diff):
         push(group_id, artifact_id, version)
 
@@ -6396,39 +6419,9 @@ def _select_delta_gavs(
     if not include_targets:
         return {"gavs": deduped[:cap], "truncated": len(deduped) > cap}
 
-    target_keys = set()
-    for upgrade in upgrades or []:
-        for version_key in ("toVersion", "fromVersion"):
-            pinned = upgrade.get(version_key)
-            if upgrade.get("groupId") and upgrade.get("artifactId") and pinned:
-                target_keys.add((upgrade.get("groupId"), upgrade.get("artifactId"), pinned))
-        for version in upgrade.get("selectedVersions") or []:
-            if upgrade.get("groupId") and upgrade.get("artifactId") and version:
-                target_keys.add((upgrade.get("groupId"), upgrade.get("artifactId"), version))
-    prefix: List[Dict[str, str]] = []
-    rest: List[Dict[str, str]] = []
-    for gav in deduped:
-        key = (gav["groupId"], gav["artifactId"], gav["version"])
-        if key in target_keys:
-            prefix.append(gav)
-            target_keys.discard(key)
-        else:
-            rest.append(gav)
-    room = max(0, cap - len(prefix))
-    return {"gavs": prefix + rest[:room], "truncated": len(rest) > room}
-
-
-def _diff_path_fields(diff: Dict[str, Any], group_id: str, artifact_id: str) -> Dict[str, Any]:
-    for bucket in ("added", "changed", "removed"):
-        for row in diff.get(bucket) or []:
-            if row.get("groupId") == group_id and row.get("artifactId") == artifact_id:
-                fields: Dict[str, Any] = {}
-                if row.get("path"):
-                    fields["path"] = row["path"]
-                if row.get("pathOmitted"):
-                    fields["pathOmitted"] = row["pathOmitted"]
-                return fields
-    return {}
+    # Targets were queued first. Deduplication preserves that prefix.
+    limit = max(cap, len(target_keys))
+    return {"gavs": deduped[:limit], "truncated": len(deduped) > limit}
 
 
 def _upgrade_vuln_item(
@@ -6482,6 +6475,8 @@ def _upgrade_vuln_item(
             item["path"] = path_fields["path"]
         if path_fields.get("pathOmitted"):
             item["pathOmitted"] = path_fields["pathOmitted"]
+        if path_fields.get("pluginMarker"):
+            item["pluginMarker"] = path_fields["pluginMarker"]
     return item
 
 
@@ -6565,16 +6560,18 @@ def _classify_vuln_delta(
         after_versions: List[str],
         *,
         target: bool,
+        before_ga: Optional[Tuple[str, str]] = None,
+        path_fields: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """Return introduced/remaining/fixed items. Closure buckets are filled
         only when ``target`` is false."""
         nonlocal fixes_incomplete, input_truncated
         delta: List[Dict[str, Any]] = []
-        before_missing = missing(group_id, artifact_id, before_versions)
+        source_ga = before_ga or (group_id, artifact_id)
+        before_missing = missing(*source_ga, before_versions)
         after_missing = missing(group_id, artifact_id, after_versions)
         if any((group_id, artifact_id, version) not in queried for version in after_missing):
             input_truncated = True
-        path_fields = None if target else _diff_path_fields(diff, group_id, artifact_id)
         versions = by_ga.get((group_id, artifact_id), {})
         queried_after = [
             version for version in after_versions
@@ -6598,9 +6595,10 @@ def _classify_vuln_delta(
                         path_fields=path_fields,
                     ))
             return delta
-        before_hits = _vulns_by_version(versions, before_versions)
+        before_hits = _vulns_by_version(by_ga.get(source_ga, {}), before_versions)
         after_hits = _vulns_by_version(versions, queried_after)
         for vuln_id in sorted(set(before_hits) | set(after_hits)):
+            item_group, item_artifact = group_id, artifact_id
             on_before = vuln_id in before_hits
             on_after = vuln_id in after_hits
             if on_before and on_after:
@@ -6615,14 +6613,16 @@ def _classify_vuln_delta(
             else:
                 relation = "fixed"
                 version, raw = _lowest_version_hit(before_hits[vuln_id])
-                if after_versions:
-                    # GA still selected: point at the after coordinate.
+                if source_ga != (group_id, artifact_id):
+                    # An implementation switch removes the old coordinate.
+                    item_group, item_artifact = source_ga
+                elif after_versions:
                     version = _sorted_versions(after_versions)[0]
             item = _upgrade_vuln_item(
                 raw,
                 relation=relation,
-                group_id=group_id,
-                artifact_id=artifact_id,
+                group_id=item_group,
+                artifact_id=item_artifact,
                 version=version,
                 selected_version=version if relation != "fixed" else None,
                 path_fields=path_fields,
@@ -6634,17 +6634,16 @@ def _classify_vuln_delta(
 
     targets: List[Dict[str, Any]] = []
     for upgrade in upgrades or []:
-        group_id = upgrade.get("groupId") or ""
-        artifact_id = upgrade.get("artifactId") or ""
-        from_version = upgrade.get("fromVersion") or ""
-        to_version = upgrade.get("toVersion") or ""
+        source = _upgrade_endpoint(upgrade, before=True)
+        destination = _upgrade_endpoint(upgrade, before=False)
+        group_id, artifact_id = destination["groupId"], destination["artifactId"]
+        from_version, to_version = source["version"], destination["version"]
         target: Dict[str, Any] = {
-            "groupId": group_id,
-            "artifactId": artifact_id,
-            "fromVersion": from_version,
-            "toVersion": to_version,
+            field: upgrade.get(field) or ""
+            for field in ("groupId", "artifactId", "fromVersion", "toVersion")
         }
         for field in (
+            "fromResolvedImplementation", "resolvedImplementation", "implementationStatus", "graphSource",
             "selectedVersions", "landed", "substitutionMatched",
             "rewroteVersionless", "targetPresent",
         ):
@@ -6690,19 +6689,21 @@ def _classify_vuln_delta(
         to_record = queried.get((group_id, artifact_id, to_version)) if to_version else None
         if from_version and to_version:
             after_versions = selected_versions or [to_version]
+            source_ga = source["groupId"], source["artifactId"]
             delta = classify_pair(
-                group_id, artifact_id, [from_version], after_versions, target=True,
+                group_id, artifact_id, [from_version], after_versions, target=True, before_ga=source_ga,
             )
             if (
                 to_record is not None
-                and not missing(group_id, artifact_id, [from_version, *after_versions])
+                and not missing(*source_ga, [from_version])
+                and not missing(group_id, artifact_id, after_versions)
             ):
                 target["vulnerabilityDelta"] = delta
         targets.append(target)
 
     for row in diff.get("added") or []:
         classify_pair(
-            row["groupId"], row["artifactId"], [], list(row.get("versions") or []), target=False,
+            row["groupId"], row["artifactId"], [], list(row.get("versions") or []), target=False, path_fields=row,
         )
     for row in diff.get("changed") or []:
         classify_pair(
@@ -6710,11 +6711,11 @@ def _classify_vuln_delta(
             row["artifactId"],
             list(row.get("fromVersions") or []),
             list(row.get("toVersions") or []),
-            target=False,
+            target=False, path_fields=row,
         )
     for row in diff.get("removed") or []:
         classify_pair(
-            row["groupId"], row["artifactId"], list(row.get("versions") or []), [], target=False,
+            row["groupId"], row["artifactId"], list(row.get("versions") or []), [], target=False, path_fields=row,
         )
 
     def sort_items(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -7345,27 +7346,13 @@ def _with_upgrade_source(
     return result
 
 
-def _marker_upgrade_result(
-    graph_source: str,
-    upgrades_out: List[Dict[str, Any]],
-) -> Dict[str, Any]:
-    echoed: List[Dict[str, Any]] = []
-    for upgrade in upgrades_out:
-        row = dict(upgrade)
-        row["error"] = "plugin marker; closure not compared"
-        echoed.append(row)
-    return {
-        "graphSource": graph_source,
-        "advisory": "unknown",
-        "partial": True,
-        "diffReliable": False,
-        "upgrades": echoed,
-        "summary": _empty_upgrade_summary(),
-        "dependencies": _empty_upgrade_dependencies(),
-        "vulnerabilities": _empty_vuln_buckets(),
-        "targets": [],
-        "notes": ["Plugin marker; closure not compared."],
-    }
+class _UpgradeGraphs(NamedTuple):
+    """One runtime-classpath comparison or one isolated POM comparison."""
+
+    targets: List[Dict[str, Any]]
+    before: Dict[str, Any]
+    after: Dict[str, Any]
+    project_graph: bool
 
 
 def _node_errors_from_depsdev(nodes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -7422,7 +7409,7 @@ def _side_from_pom_graph(fetched: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "ok": ok,
         "truncated": truncated,
-        "diffReliable": ok and not truncated and not node_errors,
+        "diffReliable": ok and not truncated and not node_errors and not fetched.get("partial"),
         "error": error,
         "nodeErrors": node_errors,
         "capabilityUnavailable": capability,
@@ -7432,43 +7419,38 @@ def _side_from_pom_graph(fetched: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _fetch_pom_closure_graph(
+    key: Tuple[str, str, str], ctx: "ResolutionContext", node_limit: Optional[int] = None,
+) -> Dict[str, Any]:
+    try:
+        if ctx.tool_deadline is not None:
+            return resolve_pom_graph(*key, ctx, deadline=ctx.tool_deadline, node_limit=node_limit)
+        return resolve_pom_graph(*key, ctx)
+    except Exception:
+        # Never interpolate exception text, which may contain a private URL.
+        return {"ok": False, "error": "POM graph fetch failed", "capabilityUnavailable": "unreachable"}
+
+
+def _pom_closure_side(row: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if row is None:
+        row = {
+            "ok": False,
+            "error": "POM graph fetch did not finish before the deadline",
+            "capabilityUnavailable": "deadline",
+        }
+    return _side_from_pom_graph(row)
+
+
 def _fetch_pom_closure_sides(
     upgrade: Dict[str, str],
     ctx: "ResolutionContext",
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    versions = [upgrade["fromVersion"], upgrade["toVersion"]]
-
     def fetch(version: str) -> Dict[str, Any]:
-        try:
-            return resolve_pom_graph(
-                upgrade["groupId"], upgrade["artifactId"], version, ctx,
-            )
-        except Exception:
-            # Do not interpolate exception text: urlopen errors can embed userinfo.
-            return {
-                "ok": False,
-                "error": "POM graph fetch failed",
-                "capabilityUnavailable": "unreachable",
-                "nodes": [],
-                "edges": [],
-                "truncated": False,
-                "partial": True,
-            }
+        return _fetch_pom_closure_graph((upgrade["groupId"], upgrade["artifactId"], version), ctx)
 
-    rows, _partial = _map_parallel(versions, fetch, deadline=_now() + TOOL_DEADLINE)
-    sides: List[Dict[str, Any]] = []
-    for row in rows:
-        if not isinstance(row, dict):
-            row = {
-                "ok": False,
-                "error": "POM graph fetch did not finish before the deadline",
-                "capabilityUnavailable": "unreachable",
-                "nodes": [],
-                "edges": [],
-                "truncated": False,
-            }
-        sides.append(_side_from_pom_graph(row))
-    return sides[0], sides[1]
+    versions = [upgrade["fromVersion"], upgrade["toVersion"]]
+    rows, _ = _map_parallel(versions, fetch, deadline=_now() + TOOL_DEADLINE)
+    return _pom_closure_side(rows[0]), _pom_closure_side(rows[1])
 
 
 def _license_row_for_gav(gav: Dict[str, str], row: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -7499,9 +7481,9 @@ def _license_row_for_gav(gav: Dict[str, str], row: Optional[Dict[str, Any]]) -> 
     return base
 
 
-def _fetch_one_depsdev_license(gav: Dict[str, str]) -> Dict[str, Any]:
+def _fetch_one_depsdev_license(gav: Dict[str, str], deadline: Optional[float] = None) -> Dict[str, Any]:
     try:
-        row = fetch_depsdev_licenses(gav["groupId"], gav["artifactId"], gav["version"])
+        row = fetch_depsdev_licenses(gav["groupId"], gav["artifactId"], gav["version"], deadline=deadline)
     except Exception:
         row = {
             "ok": False,
@@ -7512,31 +7494,13 @@ def _fetch_one_depsdev_license(gav: Dict[str, str]) -> Dict[str, Any]:
     return _license_row_for_gav(gav, row if isinstance(row, dict) else None)
 
 
-def _pom_upgrade_license_delta(
-    before: Dict[str, Any],
-    after: Dict[str, Any],
-    diff: Dict[str, Any],
-    upgrades: List[Dict[str, str]],
-    *,
-    project_license: Optional[str],
-    disallow: Optional[List[str]],
-) -> Optional[Dict[str, Any]]:
-    """License the POM closure delta from ``pomLicenses`` already on the nodes.
-
-    ``trees`` still hold the ``resolve_pom_graph`` nodes. No second POM read
-    and no ``_map_parallel``. A GAV missing from both graphs is a 404 review.
-    """
-    selected = _select_delta_gavs(
-        upgrades,
-        diff,
-        include_targets=False,
-        cap=MAX_UPGRADE_LICENSE_NODES,
-    )
-    gavs = selected["gavs"]
-    if not gavs:
-        return None
+def _pom_license_index(
+    groups: List[_UpgradeGraphs],
+) -> Dict[Tuple[str, str, str], Dict[str, Any]]:
+    """Reuse the licenses already read on POM graph nodes."""
     index: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
-    for side in (before, after):
+    sides = [side for group in groups if not group.project_graph for side in (group.before, group.after)]
+    for side in sides:
         for tree in side.get("trees") or []:
             for node in tree.get("nodes") or []:
                 if not isinstance(node, dict):
@@ -7558,67 +7522,53 @@ def _pom_upgrade_license_delta(
                     "status": 200 if not errors else 404,
                 }
                 index[key] = row
-    fetched: List[Dict[str, Any]] = []
-    for gav in gavs:
-        key = (gav["groupId"], gav["artifactId"], gav["version"])
-        known = index.get(key)
-        if known is None:
-            known = {
-                "ok": False,
-                "status": 404,
-                "licenses": [],
-                "error": "POM licenses were not on the graph node",
-            }
-        fetched.append(_license_row_for_gav(gav, known))
-    delta = _license_delta(
-        diff,
-        fetched,
-        project_license=project_license,
-        disallow=disallow,
-    )
-    if selected.get("truncated"):
-        delta["truncated"] = True
-    return delta
+    return index
 
 
 def _fetch_upgrade_license_delta(
     diff: Dict[str, Any],
-    upgrades: List[Dict[str, str]],
+    upgrades: List[Dict[str, Any]],
     *,
+    groups: List[_UpgradeGraphs],
     project_license: Optional[str],
     disallow: Optional[List[str]],
-    fetch_one: Callable[[Dict[str, str]], Dict[str, Any]],
+    deadline: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
-    """License the closure delta only. One GAV skips ``_map_parallel``."""
+    """One license cap, even with multiple independent plugin roots."""
     selected = _select_delta_gavs(
-        upgrades,
-        diff,
-        include_targets=False,
-        cap=MAX_UPGRADE_LICENSE_NODES,
+        upgrades, diff, include_targets=False, cap=MAX_UPGRADE_LICENSE_NODES,
     )
-    gavs = selected["gavs"]
-    if not gavs:
+    if not selected["gavs"]:
         return None
-    if len(gavs) == 1:
-        fetched = [fetch_one(gavs[0])]
-    else:
-        rows, _partial = _map_parallel(
-            gavs,
-            fetch_one,
-            deadline=_now() + TOOL_DEADLINE,
-        )
-        fetched = []
-        for gav, row in zip(gavs, rows):
-            if isinstance(row, dict):
-                fetched.append(row)
-            else:
-                fetched.append(_license_row_for_gav(gav, None))
-    delta = _license_delta(
-        diff,
-        fetched,
-        project_license=project_license,
-        disallow=disallow,
-    )
+    index = _pom_license_index(groups)
+    has_runtime = any(group.project_graph for group in groups)
+    fetched = []
+    pending = []
+    for gav in selected["gavs"]:
+        key = (gav["groupId"], gav["artifactId"], gav["version"])
+        known = index.get(key)
+        if known is None and has_runtime:
+            pending.append(gav)
+            continue
+        if known is None:
+            known = {"ok": False, "status": 404, "licenses": [], "error": "POM licenses unavailable"}
+        fetched.append(_license_row_for_gav(gav, known))
+
+    if pending:
+        if deadline is not None and _now() >= deadline:
+            selected["truncated"] = True
+        elif len(pending) == 1:
+            fetched.append(_fetch_one_depsdev_license(pending[0], deadline))
+        else:
+            rows, partial = _map_parallel(
+                pending, lambda gav: _fetch_one_depsdev_license(gav, deadline),
+                deadline=deadline if deadline is not None else _now() + TOOL_DEADLINE,
+            )
+            if partial:
+                selected["truncated"] = True
+            for gav, row in zip(pending, rows):
+                fetched.append(row if row is not None else _license_row_for_gav(gav, None))
+    delta = _license_delta(diff, fetched, project_license=project_license, disallow=disallow)
     if selected.get("truncated"):
         delta["truncated"] = True
     return delta
@@ -8280,28 +8230,103 @@ def _gradle_closure_trees(
     }
 
 
-def _partition_upgrade_requests(
-    upgrades: List[Dict[str, str]],
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]]]:
-    """Marker rows carry an error. Libraries are what a resolve may see."""
-    echoed: List[Dict[str, Any]] = []
-    libraries: List[Dict[str, str]] = []
-    for upgrade in upgrades:
-        row = dict(upgrade)
-        if _gradle_plugin_marker_plugin_id(upgrade["groupId"], upgrade["artifactId"]):
-            row["error"] = "plugin marker; closure not compared"
+def _plugin_upgrade_graphs(
+    markers: List[Dict[str, Any]], project_path: str, deadline: float, identity: bool,
+) -> List[_UpgradeGraphs]:
+    """Resolve both marker pins before looking up any implementation graphs.
+
+    Gradle runtime classpaths do not describe the plugin classpath. Each
+    implementation pair is compared in isolation, using the same POM graph
+    walker as an ordinary published root. A failed marker never becomes a
+    library substitution or an OSV query for the marker itself.
+    """
+    ctx: Optional[ResolutionContext]
+    try:
+        ctx = build_resolution_context({"projectPath": project_path})
+        ctx.tool_deadline = deadline
+    except Exception:
+        ctx = None
+    pins = [_upgrade_endpoint(row, before=before) for row in markers for before in (True, False)]
+    implementations = _resolve_plugin_markers(pins, ctx, deadline)
+    roots: Dict[Tuple[str, str, str], None] = {}
+    for row in markers:
+        row["graphSource"] = "pom"
+        for field, version in (("fromResolvedImplementation", "fromVersion"), ("resolvedImplementation", "toVersion")):
+            impl = implementations.get((row["groupId"], row["artifactId"], row[version]))
+            if impl:
+                row[field] = impl
+        if not row.get("fromResolvedImplementation") or not row.get("resolvedImplementation"):
+            row["implementationStatus"] = "unknown"
+            row["error"] = "Plugin implementation unknown for one or both marker versions"
+            row["capabilityUnavailable"] = "deadline" if _now() >= deadline else _MARKER_UNRESOLVED
+            continue
+        row["implementationStatus"] = "resolved"
+        for impl in (row["fromResolvedImplementation"], row["resolvedImplementation"]):
+            roots[(impl["groupId"], impl["artifactId"], impl["version"])] = None
+
+    if identity or not roots or ctx is None:
+        return []
+
+    # One before/after graph budget shared across all distinct plugin roots.
+    node_limit = max(1, (2 * MAX_TRANSITIVE_GRAPH_NODES) // len(roots))
+
+    def fetch(key: Tuple[str, str, str]) -> Optional[Dict[str, Any]]:
+        if _now() >= deadline:
+            return None
+        return _fetch_pom_closure_graph(key, ctx, node_limit)
+
+    raw, _ = _map_parallel(list(roots), fetch, deadline=deadline)
+    sides = {key: _pom_closure_side(graph) for key, graph in zip(roots, raw)}
+
+    def side(gav: Dict[str, str]) -> Dict[str, Any]:
+        return sides[(gav["groupId"], gav["artifactId"], gav["version"])]
+
+    graphs = []
+    for row in markers:
+        if row.get("error"):
+            continue
+        before = side(row["fromResolvedImplementation"])
+        after = side(row["resolvedImplementation"])
+        if not before["ok"] or not after["ok"]:
+            row["error"], capability = _graph_failure_fields(before, after)
+            if capability:
+                row["capabilityUnavailable"] = capability
         else:
-            libraries.append(upgrade)
-        echoed.append(row)
-    return echoed, libraries
+            graphs.append(_UpgradeGraphs([row], before, after, False))
+    return graphs
+
+
+def _combined_upgrade_diff(groups: List[_UpgradeGraphs]) -> Dict[str, Any]:
+    """Keep independent classpaths separate, then apply one output cap."""
+    combined: Dict[str, Any] = {
+        **_empty_upgrade_dependencies(), "summary": _empty_upgrade_summary(),
+        "dependenciesTruncated": False, "diffReliable": True,
+    }
+    for group in groups:
+        diff = _diff_closure(group.before, group.after, group.targets, project_graph=group.project_graph)
+        if not diff["diffReliable"]:
+            combined["diffReliable"] = False
+        if diff["dependenciesTruncated"]:
+            combined["dependenciesTruncated"] = True
+        for key, count in diff["summary"].items():
+            combined["summary"][key] += count
+        marker = group.targets[0] if group.targets[0].get("resolvedImplementation") else None
+        for bucket in ("added", "changed", "removed"):
+            for row in diff[bucket]:
+                if len(combined[bucket]) >= MAX_UPGRADE_DIFF_ROWS:
+                    combined["dependenciesTruncated"] = True
+                    break
+                if marker:
+                    row["pluginMarker"] = marker["groupId"]
+                combined[bucket].append(row)
+    return combined
 
 
 def compare_upgrade_closure(args: Dict) -> Dict[str, Any]:
-    """Compare a direct upgrade before and after the candidate version.
+    """Compare library classpaths and isolated plugin implementation pairs.
 
-    ``auto`` uses Gradle when a wrapper exists, otherwise one POM-graph pair.
-    A Gradle failure is not replaced with a POM graph. ``advisory`` is not a
-    safety verdict. ``get_transitive_graph`` is not used (it drops ``relation``).
+    Only libraries participate in Gradle runtime substitutions. A failed
+    Gradle resolve is never replaced with a POM graph.
     """
     project_path = _upgrade_project_path(args)
     graph_source = _select_upgrade_graph_source(args, project_path)
@@ -8309,140 +8334,119 @@ def compare_upgrade_closure(args: Dict) -> Dict[str, Any]:
     if graph_source == "pom" and len(upgrades) != 1:
         raise ValueError("pom compares exactly one upgrade")
     substitution = _upgrade_substitution(args)
-    upgrades_out, libraries = _partition_upgrade_requests(upgrades)
-
-    if not libraries:
-        result = _marker_upgrade_result(graph_source, upgrades_out)
-        _log_upgrade_closure(result)
-        return result
-
-    if all(upgrade["fromVersion"] == upgrade["toVersion"] for upgrade in libraries):
-        ranked = _advisory_for_upgrade(all_identity=True, targets=libraries)
-        result = _with_upgrade_source(graph_source, upgrades_out, ranked)
-        if any(upgrade.get("error") for upgrade in upgrades_out):
-            # A marker in an otherwise unchanged batch is not "none".
-            result["advisory"] = "unknown"
-            result["partial"] = True
-            result["targets"] = []
-            result["notes"] = [
-                "Plugin marker; closure not compared.",
-                _ADVISORY_IDENTITY_NOTE,
-            ]
-        _log_upgrade_closure(result)
-        return result
-
     include_licenses = _upgrade_include_licenses(args)
     project_license, disallow = _upgrade_license_policy_args(args)
+    identity = all(upgrade["fromVersion"] == upgrade["toVersion"] for upgrade in upgrades)
+    upgrades_out: List[Dict[str, Any]] = [dict(u) for u in upgrades]
+    markers: List[Dict[str, Any]] = []
+    libraries: List[Dict[str, Any]] = []
+    for row in upgrades_out:
+        if _gradle_plugin_marker_plugin_id(row["groupId"], row["artifactId"]):
+            markers.append(row)
+        else:
+            libraries.append(row)
+    if not libraries:
+        graph_source = "pom"
+
+    groups: List[_UpgradeGraphs] = []
     launched_gradle = False
     requests: Optional[List[Dict[str, Any]]] = None
-    pom_ctx: Optional["ResolutionContext"] = None
-    if graph_source == "gradle":
-        fetched = _gradle_closure_trees(project_path, libraries, substitution)
-        before = fetched["before"]
-        after = fetched["after"]
-        requests = list(fetched.get("requests") or [])
-        launched_gradle = bool(fetched.get("launched"))
-    else:
-        pom_ctx = build_resolution_context({"projectPath": project_path})
-        before, after = _fetch_pom_closure_sides(libraries[0], pom_ctx)
-
-    if not before["ok"] or not after["ok"]:
-        ranked = _advisory_for_upgrade(
-            targets=[dict(upgrade) for upgrade in libraries],
-            before_ok=bool(before["ok"]),
-            after_ok=bool(after["ok"]),
-        )
-        error, capability = _graph_failure_fields(before, after)
-        result = _with_upgrade_source(
-            graph_source,
-            upgrades_out,
-            ranked,
-            error=error,
-            capability=capability,
-        )
-        if requests is not None:
-            result["requests"] = requests
-        _log_upgrade_closure(
-            result, before=before, after=after, launched_gradle=launched_gradle,
-        )
-        return result
-
-    compared = libraries
-    if graph_source == "gradle":
-        compared = []
-        for upgrade in libraries:
-            row = dict(upgrade)
-            row.update(_gradle_resolution_fields(upgrade, after))
-            compared.append(row)
-    diff = _diff_closure(
-        before,
-        after,
-        compared,
-        project_graph=(graph_source == "gradle"),
-    )
-    selected = _select_delta_gavs(compared, diff)
-    records = query_osv_batch(selected["gavs"]) if selected["gavs"] else []
-    classified = _classify_vuln_delta(compared, diff, records)
-    license_delta = None
-    if include_licenses:
-        if graph_source == "pom":
-            license_delta = _pom_upgrade_license_delta(
-                before,
-                after,
-                diff,
-                compared,
-                project_license=project_license,
-                disallow=disallow,
-            )
+    before, after = None, None
+    if libraries and not identity:
+        if graph_source == "gradle":
+            fetched = _gradle_closure_trees(project_path, libraries, substitution)
+            before, after = fetched["before"], fetched["after"]
+            requests = list(fetched.get("requests") or [])
+            launched_gradle = bool(fetched.get("launched"))
         else:
-            license_delta = _fetch_upgrade_license_delta(
-                diff,
-                compared,
-                project_license=project_license,
-                disallow=disallow,
-                fetch_one=_fetch_one_depsdev_license,
-            )
-    if graph_source == "gradle":
-        notes = _gradle_closure_notes(include_licenses)
+            ctx = build_resolution_context({"projectPath": project_path})
+            before, after = _fetch_pom_closure_sides(libraries[0], ctx)
+        if not before["ok"] or not after["ok"]:
+            error, capability = _graph_failure_fields(before, after)
+            for row in libraries:
+                row["error"] = error
+                if capability:
+                    row["capabilityUnavailable"] = capability
+        else:
+            targets = [dict(u) for u in libraries]
+            if graph_source == "gradle":
+                for target in targets:
+                    target.update(_gradle_resolution_fields(target, after))
+            groups.append(_UpgradeGraphs(targets, before, after, graph_source == "gradle"))
+
+    # The wrapper has a separate process timeout. After that, share one
+    # network budget across every marker, graph walk, OSV and license check.
+    deadline = None
+    if markers:
+        deadline = _now() + TOOL_DEADLINE
+        groups.extend(_plugin_upgrade_graphs(markers, project_path, deadline, identity))
+    failures = [row for row in upgrades_out if row.get("error")]
+    notes: List[str] = []
+    if markers:
+        notes.append("Plugin markers use isolated implementation POM graphs outside the Gradle runtime classpath.")
+    if failures:
+        notes.append("A requested coordinate was not closure-checked. See the error on its upgrade row.")
+
+    if not groups:
+        if identity and not failures:
+            ranked = _advisory_for_upgrade(all_identity=True, targets=upgrades_out)
+            ranked["targets"] = [dict(row) for row in upgrades_out]
+        else:
+            ranked = _advisory_for_upgrade(targets=upgrades_out, before_ok=False)
+        result = _with_upgrade_source(
+            graph_source, upgrades_out, ranked, notes=notes,
+            error=failures[0]["error"] if failures else None,
+            capability=next((r["capabilityUnavailable"] for r in failures if r.get("capabilityUnavailable")), None),
+        )
     else:
-        notes = _pom_closure_notes(include_licenses)
-    if any(row.get("rewroteVersionless") for row in compared):
-        notes = list(notes) + [_VERSIONLESS_ARM_NOTE]
-    ranked = _advisory_for_upgrade(
-        targets=classified["targets"],
-        before_ok=True,
-        after_ok=True,
-        diff_reliable=bool(diff.get("diffReliable")),
-        diff=diff,
-        vulnerabilities=classified["vulnerabilities"],
-        license_delta=license_delta,
-        fixes_incomplete=bool(classified.get("fixesIncomplete")),
-        details_incomplete=any(
-            v.get("detailsUnavailable") for record in records for v in record.get("vulnerabilities", [])
-        ),
-        capability_unavailable=classified.get("capabilityUnavailable"),
-        input_truncated=bool(classified.get("inputTruncated") or selected.get("truncated")),
-    )
-    if any(row.get("error") for row in upgrades_out) and ranked.get("advisory") == "none":
-        ranked = dict(ranked)
-        ranked["advisory"] = "review"
-        ranked["partial"] = True
-        ranked["notes"] = [
-            "A requested coordinate was not closure-checked.",
-            *list(ranked.get("notes") or []),
+        diff = _combined_upgrade_diff(groups)
+        targets_by_ga = {
+            (row["groupId"], row["artifactId"]): row for group in groups for row in group.targets
+        }
+        compared = [
+            targets_by_ga[row["groupId"], row["artifactId"]]
+            for row in upgrades_out if not row.get("error")
         ]
-    result = _with_upgrade_source(
-        graph_source,
-        upgrades_out,
-        ranked,
-        truncated=bool(before.get("truncated") or after.get("truncated")),
-        notes=notes,
-    )
+        selected = _select_delta_gavs(compared, diff)
+        if deadline is None:
+            records = query_osv_batch(selected["gavs"])
+        else:
+            records = query_osv_batch(selected["gavs"], deadline=deadline)
+        classified = _classify_vuln_delta(compared, diff, records)
+        checked = iter(classified["targets"])
+        targets = [row if row.get("error") else next(checked) for row in upgrades_out]
+        license_delta = None
+        if include_licenses:
+            license_delta = _fetch_upgrade_license_delta(
+                diff, compared, groups=groups, project_license=project_license,
+                disallow=disallow, deadline=deadline,
+            )
+        if any(group.project_graph for group in groups):
+            notes.extend(_gradle_closure_notes(include_licenses))
+        if any(not group.project_graph for group in groups):
+            notes.extend(_pom_closure_notes(include_licenses))
+        if any(row.get("rewroteVersionless") for row in compared):
+            notes.append(_VERSIONLESS_ARM_NOTE)
+        ranked = _advisory_for_upgrade(
+            targets=targets,
+            diff_reliable=diff["diffReliable"] and not failures,
+            diff=diff,
+            vulnerabilities=classified["vulnerabilities"],
+            license_delta=license_delta,
+            fixes_incomplete=bool(classified.get("fixesIncomplete")),
+            details_incomplete=any(
+                v.get("detailsUnavailable") for record in records for v in record.get("vulnerabilities", [])
+            ),
+            capability_unavailable=classified.get("capabilityUnavailable"),
+            input_truncated=bool(classified.get("inputTruncated") or selected.get("truncated")),
+        )
+        result = _with_upgrade_source(
+            graph_source, upgrades_out, ranked, notes=notes,
+            truncated=any(g.before.get("truncated") or g.after.get("truncated") for g in groups),
+        )
     if requests is not None:
         result["requests"] = requests
-    _log_upgrade_closure(
-        result, before=before, after=after, launched_gradle=launched_gradle,
-    )
+    _log_upgrade_closure(result, before=before, after=after, launched_gradle=launched_gradle)
     return result
 
 
@@ -10593,52 +10597,96 @@ def _gradle_plugin_marker_plugin_id(group_id: str, artifact_id: str) -> Optional
 def resolve_plugin_marker_implementation(
     group_id: str, artifact_id: str, version: Optional[str], ctx: "ResolutionContext"
 ) -> Optional[Dict[str, str]]:
-    """Gradle plugin marker artifacts are minimal POMs whose only purpose is a
-    single <dependency> pointing at the real implementation artifact — OSV indexes
-    the implementation, not the marker, so callers must resolve markers before
-    querying vulnerabilities (#290). Returns {groupId, artifactId, version} of the
-    resolved implementation, or None when the coordinate isn't a marker, or
-    resolution fails for any reason (missing version, POM fetch failure, no/
-    incomplete <dependency> block, unresolved ${...} property) — callers MUST
-    degrade gracefully on None, never raise."""
-    if not _gradle_plugin_marker_plugin_id(group_id, artifact_id):
+    """Return the one concrete implementation GAV named by a marker POM.
+
+    Ignore managed, profile and build dependencies. An ambiguous declaration,
+    missing POM or unresolved version leaves implementation facts unknown.
+    """
+    if not version or not _gradle_plugin_marker_plugin_id(group_id, artifact_id):
         return None
-    if not version:
+    try:
+        if ctx.tool_deadline is not None:
+            remaining = ctx.tool_deadline - _now()
+            if remaining <= 0:
+                return None
+            pom = fetch_pom(group_id, artifact_id, version, ctx, deadline_monotonic=time.monotonic() + remaining)
+        else:
+            pom = fetch_pom(group_id, artifact_id, version, ctx)
+    except Exception:
         return None
-    if ctx.tool_deadline is not None:
-        remaining = ctx.tool_deadline - _now()
-        if remaining <= 0:
-            return None
-        pom = fetch_pom(group_id, artifact_id, version, ctx, deadline_monotonic=time.monotonic() + remaining)
-    else:
-        pom = fetch_pom(group_id, artifact_id, version, ctx)
     if not pom:
         return None
-    xml = _strip_xml_comments(pom)
-    # Drop any <dependencyManagement> block before searching: it holds version
-    # pins, not the marker's real implementation dependency, and an unscoped
-    # search would match a <dependency> inside it first if one is present.
-    # NOTE: duplicates _parse_maven_deps' dependency-block extraction (~1508)
-    # with slightly different field requirements; not unified to keep this fix
-    # minimal — candidate for a future shared single-dependency-block parser.
-    xml = re.sub(r"<dependencyManagement>[\s\S]*?</dependencyManagement>", "", xml)
-    dep_m = re.search(r"<dependency>([\s\S]*?)</dependency>", xml)
-    if not dep_m:
+    xml = _pom_dependency_xml(pom)
+    props = _parse_pom_properties(xml)
+    props.update(_pom_project_property_defaults(xml, version))
+    deps = _parse_direct_pom_dependencies(xml, props)
+    if len(deps) != 1 or len(re.findall(r"<dependency\b", xml)) != 1:
         return None
-    block = dep_m.group(1)
-    gid_m = _extract_tag(block, "groupId")
-    aid_m = _extract_tag(block, "artifactId")
-    ver_m = _extract_tag(block, "version")
-    if not gid_m or not aid_m or not ver_m:
+    dep = deps[0]
+    group, artifact, pin = dep["groupId"], dep["artifactId"], dep.get("version")
+    if (
+        dep.get("skip") or not pin or (dep.get("scope") or "compile") not in _POM_KEPT_SCOPES
+        or not _UPGRADE_GA_RE.fullmatch(group) or not _UPGRADE_GA_RE.fullmatch(artifact)
+        or not _UPGRADE_VERSION_RE.fullmatch(pin) or pin.endswith("+")
+        or pin.upper() in ("LATEST", "RELEASE")
+        or not _pom_coordinate_local_safe(group, artifact, pin)
+        or _gradle_plugin_marker_plugin_id(group, artifact)
+    ):
         return None
-    impl_group_id = gid_m.strip()
-    impl_artifact_id = aid_m.strip()
-    impl_version = ver_m.strip()
-    if not impl_group_id or not impl_artifact_id or not impl_version:
-        return None
-    if impl_version.startswith("${"):
-        return None
-    return {"groupId": impl_group_id, "artifactId": impl_artifact_id, "version": impl_version}
+    return {"groupId": group, "artifactId": artifact, "version": pin}
+
+
+_MARKER_UNRESOLVED = "plugin_marker_unresolved"
+
+
+def _resolve_plugin_markers(
+    deps: List[Dict], ctx: Optional["ResolutionContext"], deadline: Optional[float],
+) -> Dict[Tuple[str, str, str], Optional[Dict[str, str]]]:
+    """Resolve each distinct marker once. Missing keys are ordinary libraries."""
+    pins = list(dict.fromkeys(
+        (dep["groupId"], dep["artifactId"], dep["version"])
+        for dep in deps if _gradle_plugin_marker_plugin_id(dep["groupId"], dep["artifactId"])
+    ))
+    if not pins or ctx is None:
+        return dict.fromkeys(pins)
+
+    def resolve(key: Tuple[str, str, str]) -> Optional[Dict[str, str]]:
+        return resolve_plugin_marker_implementation(*key, ctx)
+
+    resolved, _ = _map_parallel(pins, resolve, deadline=deadline)
+    return dict(zip(pins, resolved))
+
+
+def _query_osv_dependencies(
+    deps: List[Dict], ctx: Optional["ResolutionContext"], deadline: Optional[float],
+) -> List[Dict]:
+    """Query libraries and resolved implementations, retaining each caller's identity."""
+    markers = _resolve_plugin_markers(deps, ctx, deadline)
+    queries: List[Dict] = []
+    rows: List[Dict] = []
+    for dep in deps:
+        key = dep["groupId"], dep["artifactId"], dep["version"]
+        implementation = markers.get(key)
+        if implementation:
+            queries.append(implementation)
+            rows.append({**dep, "resolvedImplementation": implementation, "implementationStatus": "resolved"})
+        elif key in markers:
+            expired = deadline is not None and _now() >= deadline
+            rows.append({
+                **dep, "vulnerabilities": [], "implementationStatus": "unknown",
+                "capabilityUnavailable": "deadline" if expired else _MARKER_UNRESOLVED,
+            })
+        else:
+            queries.append(dep)
+            rows.append({})
+    if not queries:
+        return rows
+    if deadline is not None and _now() >= deadline:
+        answers = [{**dep, "vulnerabilities": [], "capabilityUnavailable": "deadline"} for dep in queries]
+    else:
+        answers = query_osv_batch(queries, deadline)
+    results = iter(answers)
+    return [row if row.get("capabilityUnavailable") else {**next(results), **row} for row in rows]
 
 
 def guess_github_repo(group_id: str, artifact_id: str) -> Optional[Dict[str, str]]:
@@ -11624,7 +11672,7 @@ def _is_malicious_id(vuln_id: str) -> bool:
     return vuln_id.startswith("MAL-")
 
 
-def _osv_request_limits(deadline: Optional[float]) -> Tuple[float, Optional[float]]:
+def _external_request_limits(deadline: Optional[float]) -> Tuple[float, Optional[float]]:
     """Bound the socket timeout and the retry loop to the same remaining time."""
     if deadline is None:
         return HTTP_TIMEOUT_EXTERNAL, None
@@ -11638,7 +11686,7 @@ def _fetch_osv_vuln(vuln_id: str, deadline: Optional[float] = None) -> Optional[
         return None
     url = _osv_vuln_url(vuln_id)
     try:
-        timeout, mono_deadline = _osv_request_limits(deadline)
+        timeout, mono_deadline = _external_request_limits(deadline)
         if timeout <= 0:
             return None
         status, body = http_get(url, timeout=timeout, deadline_monotonic=mono_deadline)
@@ -11854,7 +11902,7 @@ def _query_osv_batch_chunk_bare(
         {"package": {"name": f"{d['groupId']}:{d['artifactId']}", "ecosystem": "Maven"}, "version": d["version"]}
         for d in deps
     ]
-    timeout, mono_deadline = _osv_request_limits(deadline)
+    timeout, mono_deadline = _external_request_limits(deadline)
     if timeout <= 0:
         return [], "deadline"
     try:
@@ -16832,40 +16880,9 @@ def handle_get_dependency_vulnerabilities(args: Dict) -> Any:
         except Exception:
             ctx = None
 
-    # #400: marker resolution is a per-dependency POM fetch — parallelize it
-    # the same way as the other batch fan-outs. No new try/except is added
-    # here: resolve_plugin_marker_implementation is documented as never
-    # raising (degrades to None on any failure), matching the original
-    # sequential loop, which had none either.
-    def _resolve_one(dep: Dict) -> Optional[Dict]:
-        return (
-            resolve_plugin_marker_implementation(
-                dep["groupId"], dep["artifactId"], dep.get("version"), ctx
-            )
-            if ctx is not None
-            else None
-        )
-
-    resolutions, _partial = _map_parallel(original_deps, _resolve_one, deadline=deadline)
-    query_deps = [
-        resolved if resolved else dep
-        for dep, resolved in zip(original_deps, resolutions)
-    ]
-
-    # NOTE: unlike handle_audit_project_dependencies, this does not dedupe
-    # identical (groupId, artifactId, version) requests before querying OSV —
-    # known minor inefficiency, left as a follow-up rather than risking a
-    # larger restructure here.
-    raw = query_osv_batch(query_deps, deadline)
     results = []
     capability: Optional[str] = None
-    for i, r in enumerate(raw):
-        entry = dict(r)
-        if resolutions[i]:
-            entry["groupId"] = original_deps[i]["groupId"]
-            entry["artifactId"] = original_deps[i]["artifactId"]
-            entry["version"] = original_deps[i]["version"]
-            entry["resolvedImplementation"] = resolutions[i]
+    for entry in _query_osv_dependencies(original_deps, ctx, deadline):
         findings = entry.get("vulnerabilities") or []
         entry["vulnerabilities"] = _without_line_match(findings)
         entry["vulnerabilityCount"] = len(findings)
@@ -16886,15 +16903,14 @@ def handle_get_dependency_vulnerabilities(args: Dict) -> Any:
 
 @_with_observed_at
 def handle_get_dependency_health(args: Dict) -> Any:
-    ctx = build_resolution_context(args)
+    ctx: Optional[ResolutionContext]
+    try:
+        ctx = build_resolution_context(args)
+    except Exception:
+        ctx = None
 
-    # #400: parallelize the per-dependency fan-out (metadata + POM + GitHub
-    # API calls, several per dep). Per-item error handling is preserved
-    # EXACTLY as it was in the sequential loop: only the initial
-    # fetch_metadata call is guarded by a try/except (as before) — anything
-    # raised further down still propagates and fails the whole call, matching
-    # the original code, which had no try/except around the rest of the body
-    # either. #400 changes performance, not error-handling semantics.
+    # Keep publication information on the coordinate the user can declare.
+    # A marker's implementation supplies the health and repository signals.
     @_with_observed_at
     def _check_one(dep: Dict) -> Dict[str, Any]:
         group_id = dep["groupId"]
@@ -16909,26 +16925,51 @@ def handle_get_dependency_health(args: Dict) -> Any:
             "github": None,
             "signals": [],
         }
+        marker = _gradle_plugin_marker_plugin_id(group_id, artifact_id)
+        if ctx is None:
+            result["healthError"] = "Repository context unavailable"
+            if marker:
+                if requested_version:
+                    result["version"] = requested_version
+                result["implementationStatus"] = "unknown"
+                result["capabilityUnavailable"] = _MARKER_UNRESOLVED
+            return result
+        target_version = requested_version
         try:
             metadata = fetch_metadata(group_id, artifact_id, ctx)
         except Exception as e:
-            result["healthError"] = str(e)
-            return result
-
-        versions = metadata["versions"]
-        result["versionCount"] = len(versions)
-        result["lastPublishedToMaven"] = metadata.get("lastUpdated")
-        latest_version = find_bare_stable(versions)
-        if latest_version:
-            result["latestVersion"] = latest_version
-            result["stability"] = "stable"
+            if not marker:
+                result["healthError"] = str(e)
+                return result
+            # A pinned marker can still have a readable POM.
+            result["warnings"] = ["Plugin version metadata unavailable"]
         else:
-            result["signals"].append("no stable release")
+            versions = metadata["versions"]
+            result["versionCount"] = len(versions)
+            result["lastPublishedToMaven"] = metadata.get("lastUpdated")
+            latest_version = find_bare_stable(versions)
+            if latest_version:
+                result["latestVersion"] = latest_version
+                result["stability"] = "stable"
+            else:
+                result["signals"].append("no stable release")
+            target_version = requested_version or latest_version
+            _attach_version_provenance(result, metadata, target_version)
 
-        target_version = requested_version or latest_version
-        # Requested version, else the bare stable. A requested version absent
-        # from the map omits resolvedFrom rather than borrowing another repo.
-        _attach_version_provenance(result, metadata, target_version)
+        if marker:
+            if target_version:
+                result["version"] = target_version
+            implementation = resolve_plugin_marker_implementation(group_id, artifact_id, target_version, ctx)
+            if not implementation:
+                result["implementationStatus"] = "unknown"
+                result["healthError"] = "Plugin implementation unknown"
+                result["capabilityUnavailable"] = _MARKER_UNRESOLVED
+                return result
+            result["implementationStatus"] = "resolved"
+            result["resolvedImplementation"] = implementation
+            group_id = implementation["groupId"]
+            artifact_id = implementation["artifactId"]
+            target_version = implementation["version"]
 
         gh_repo = None
         pom_licenses: List[Dict[str, Optional[str]]] = []
@@ -17515,69 +17556,31 @@ def handle_audit_project_dependencies(args: Dict) -> Any:
             key = f"{a['groupId']}:{a['artifactId']}:{a['currentVersion']}"
             gav_map.setdefault(key, []).append(a)
 
-        # #400/#402: parallelize the per-unique-GAV marker-resolution fan-out
-        # (each is its OWN POM fetch). unique_keys fixes gav_map's insertion
-        # order up front so results stay index-mapped to it. No try/except is
-        # added here: resolve_plugin_marker_implementation never raises
-        # (degrades to None), matching the original loop. A deadline cutoff
-        # ALSO surfaces as None here — indistinguishable from (and handled
-        # identically to) a coordinate that genuinely resolved to "not a
-        # marker": both fall back to querying OSV with the ORIGINAL GAV below,
-        # which was already this loop's existing behavior for a falsy result.
-        unique_keys = list(gav_map.keys())
-        firsts = [gav_map[key][0] for key in unique_keys]
-
-        def _resolve_marker_one(first: Dict) -> Optional[Dict]:
-            return resolve_plugin_marker_implementation(
-                first["groupId"], first["artifactId"], first["currentVersion"], ctx
-            )
-
-        resolved_list, marker_partial = _map_parallel(
-            firsts, _resolve_marker_one,
-            max_workers=MAX_PARALLEL_FETCHES, deadline=deadline,
-        )
-        if marker_partial:
-            deadline_hit = True
-        resolved_impls: Dict[str, Optional[Dict]] = dict(zip(unique_keys, resolved_list))
         unique_gavs = [
-            resolved if resolved else {
-                "groupId": first["groupId"],
-                "artifactId": first["artifactId"],
-                "version": first["currentVersion"],
-            }
-            for first, resolved in zip(firsts, resolved_list)
+            {"groupId": rows[0]["groupId"], "artifactId": rows[0]["artifactId"],
+             "version": rows[0]["currentVersion"]}
+            for rows in gav_map.values()
         ]
-
-        vuln_results: Optional[List[Dict]] = None
-        if deadline_hit or _now() >= deadline:
+        vuln_results = _query_osv_dependencies(unique_gavs, ctx, deadline)
+        if _now() >= deadline:
             deadline_hit = True
-        else:
-            vuln_results = query_osv_batch(unique_gavs, deadline)
-            if _now() >= deadline:
-                deadline_hit = True
-        if vuln_results is not None:
-            for i, key in enumerate(unique_keys):
-                targets = gav_map.get(key, [])
-                mapped_vulns = [
-                    {
-                        "id": v["id"],
-                        "severity": v.get("severity"),
-                        "fixedVersion": v.get("fixedVersion"),
-                        "malicious": v.get("malicious", False),
-                        **({"detailsUnavailable": v["detailsUnavailable"]} if v.get("detailsUnavailable") else {}),
-                    }
-                    for v in vuln_results[i].get("vulnerabilities", [])
-                ]
-                resolved = resolved_impls.get(key)
-                entry_cap = vuln_results[i].get("capabilityUnavailable")
-                if entry_cap and osv_capability is None:
-                    osv_capability = entry_cap
-                for target in targets:
-                    target["vulnerabilities"] = mapped_vulns
-                    if entry_cap:
-                        target["capabilityUnavailable"] = entry_cap
-                    if resolved:
-                        target["resolvedImplementation"] = resolved
+        for targets, answer in zip(gav_map.values(), vuln_results):
+            mapped_vulns = [
+                {
+                    "id": v["id"],
+                    "severity": v.get("severity"),
+                    "fixedVersion": v.get("fixedVersion"),
+                    "malicious": v.get("malicious", False),
+                    **({"detailsUnavailable": v["detailsUnavailable"]} if v.get("detailsUnavailable") else {}),
+                }
+                for v in answer.get("vulnerabilities", [])
+            ]
+            osv_capability = osv_capability or answer.get("capabilityUnavailable")
+            for target in targets:
+                target["vulnerabilities"] = mapped_vulns
+                for field in ("capabilityUnavailable", "implementationStatus", "resolvedImplementation"):
+                    if field in answer:
+                        target[field] = answer[field]
 
     if include_vulns and deadline_hit:
         # Metadata or marker lookup may have consumed the budget before
@@ -18237,6 +18240,10 @@ _VULN_ITEM_SCHEMA: Dict[str, Any] = {
     },
     "required": ["id", "summary", "malicious"],
 }
+_IMPLEMENTATION_STATUS_SCHEMA: Dict[str, Any] = {
+    "type": "string", "enum": ["resolved", "unknown"],
+    "description": "Whether a plugin marker identified one concrete implementation.",
+}
 _SAFE_UPGRADE_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -18869,7 +18876,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "get_dependency_vulnerabilities",
-        "description": "Check dependencies for known vulnerabilities using the OSV.dev database. Each dependency requires a pinned version — OSV lookups are version-specific and version-less coordinates are not queried. An empty vulnerabilities list only indicates no known advisory if that row has no capabilityUnavailable. Invalid or incomplete OSV batches leave the affected coordinates unverified. OSV coverage is incomplete and reporting can lag disclosure. detailsUnavailable means the advisory ID is known but its details could not be loaded. safeUpgrade.version is an inferred boundary by default. Set verifySafeUpgrade to check publication and query OSV for the exact candidate. Only a checked candidate with no reported advisories can set fixesAllKnown to true. This is advisory, never a guarantee.",
+        "description": "Check dependencies for known vulnerabilities using the OSV.dev database. Each dependency requires a pinned version — OSV lookups are version-specific and version-less coordinates are not queried. An empty vulnerabilities list only indicates no known advisory if that row has no capabilityUnavailable. A plugin marker with unknown implementationStatus is unverified. Invalid or incomplete OSV batches leave the affected coordinates unverified. OSV coverage is incomplete and reporting can lag disclosure. detailsUnavailable means the advisory ID is known but its details could not be loaded. safeUpgrade.version is an inferred boundary by default. Set verifySafeUpgrade to check publication and query OSV for the exact candidate. Only a checked candidate with no reported advisories can set fixesAllKnown to true. This is advisory, never a guarantee.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -18912,6 +18919,7 @@ TOOLS: List[Dict[str, Any]] = [
                             "version": {"type": "string"},
                             "vulnerabilities": {"type": "array", "items": _VULN_ITEM_SCHEMA},
                             "vulnerabilityCount": {"type": "integer"},
+                            "implementationStatus": _IMPLEMENTATION_STATUS_SCHEMA,
                             "resolvedImplementation": _GAV_SCHEMA,
                             "safeUpgrade": _SAFE_UPGRADE_SCHEMA,
                             "capabilityUnavailable": {"type": "string"},
@@ -18928,7 +18936,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "get_dependency_health",
-        "description": "Get health signals for Maven dependencies: version info, GitHub activity, issue stats, license, and maintenance signals. When the GitHub repository is known, also surfaces the OpenSSF Scorecard (overallScore + per-check name/score/reason) from deps.dev when one is on file — omitted (or flagged with capabilityUnavailable) when deps.dev has no scorecard for that repo, is offline, or is unreachable.",
+        "description": "Get health signals for Maven dependencies: version info, GitHub activity, issue stats, license, and maintenance signals. Plugin marker versions stay on the marker. Health uses its resolvedImplementation or reports implementationStatus unknown. When the GitHub repository is known, also surfaces the OpenSSF Scorecard (overallScore + per-check name/score/reason) from deps.dev when one is on file — omitted (or flagged with capabilityUnavailable) when deps.dev has no scorecard for that repo, is offline, or is unreachable.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -18963,7 +18971,12 @@ TOOLS: List[Dict[str, Any]] = [
                             "observedAt": _OBSERVED_AT_SCHEMA,
                             "groupId": {"type": "string"},
                             "artifactId": {"type": "string"},
+                            "version": {"type": "string"},
                             "versionCount": {"type": "integer"},
+                            "implementationStatus": _IMPLEMENTATION_STATUS_SCHEMA,
+                            "resolvedImplementation": _GAV_SCHEMA,
+                            "capabilityUnavailable": {"type": "string"},
+                            "healthError": {"type": "string"},
                             "repository": {"type": ["object", "null"]},
                             "scm": {"type": ["object", "null"]},
                             "github": {
@@ -19176,7 +19189,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "audit_project_dependencies",
-        "description": "Orchestrates a full dependency audit: scans project build files, returns candidate versions newer than each pin, and optionally queries OSV.dev for vulnerabilities of the pinned versions. Optional includeLicenses adds license categorization, summary, and newLicenseCategories (categories unique in the scanned set). Optional onlyIssues keeps findings and incomplete checks. Summary counts cover the full scan. Incomplete counts can overlap with findings. Disabled checks are listed separately. Findings without details keep their IDs and count toward summary.advisoriesWithoutDetails.",
+        "description": "Orchestrates a full dependency audit: scans project build files, returns candidate versions newer than each pin, and optionally queries OSV.dev for vulnerabilities of the pinned versions. Optional includeLicenses adds license categorization, summary, and newLicenseCategories (categories unique in the scanned set). Optional onlyIssues keeps findings and incomplete checks. Summary counts cover the full scan. Incomplete counts can overlap with findings. Disabled checks are listed separately. Findings without details keep their IDs and count toward summary.advisoriesWithoutDetails. Check implementationStatus for Gradle plugin markers. An unresolved marker stays unverified.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -19231,6 +19244,8 @@ TOOLS: List[Dict[str, Any]] = [
                             "repositoryErrors": {"type": "array", "items": _REPOSITORY_ERROR_SCHEMA},
                             "warnings": _WARNINGS_SCHEMA,
                             "capabilityUnavailable": {"type": "string"},
+                            "implementationStatus": _IMPLEMENTATION_STATUS_SCHEMA,
+                            "resolvedImplementation": _GAV_SCHEMA,
                             "incompleteChecks": {
                                 "type": "array",
                                 "items": {"type": "string", "enum": ["versions", "vulnerabilities", "licenses"]},
@@ -19498,6 +19513,8 @@ TOOLS: List[Dict[str, Any]] = [
             "substitutions); otherwise one POM graph for exactly one upgrade. "
             "Gradle does not fall back to the POM graph after a failure. The POM "
             "graph is an isolated published-POM walk, not a project resolve. "
+            "Plugin markers always use separate implementation POM graphs. "
+            "Unresolved marker pins leave that upgrade unknown. "
             "advisory is not a safety verdict; none and unknown do not mean the "
             "coordinate is safe."
         ),
@@ -19585,6 +19602,11 @@ TOOLS: List[Dict[str, Any]] = [
                             "artifactId": {"type": "string"},
                             "fromVersion": {"type": "string"},
                             "toVersion": {"type": "string"},
+                            "graphSource": {"type": "string"},
+                            "fromResolvedImplementation": _GAV_SCHEMA,
+                            "resolvedImplementation": _GAV_SCHEMA,
+                            "implementationStatus": _IMPLEMENTATION_STATUS_SCHEMA,
+                            "capabilityUnavailable": {"type": "string"},
                             "error": {"type": "string"},
                         },
                         "required": ["groupId", "artifactId", "fromVersion", "toVersion"],
@@ -19628,6 +19650,11 @@ TOOLS: List[Dict[str, Any]] = [
                             "artifactId": {"type": "string"},
                             "fromVersion": {"type": "string"},
                             "toVersion": {"type": "string"},
+                            "graphSource": {"type": "string"},
+                            "fromResolvedImplementation": _GAV_SCHEMA,
+                            "resolvedImplementation": _GAV_SCHEMA,
+                            "implementationStatus": _IMPLEMENTATION_STATUS_SCHEMA,
+                            "error": {"type": "string"},
                             "selectedVersions": {"type": "array", "items": {"type": "string"}},
                             "landed": {"type": "boolean"},
                             "substitutionMatched": {"type": "integer"},
