@@ -322,6 +322,116 @@ class MavenManagementTest(unittest.TestCase):
                     self.assertNotIn("effectiveVersion", standalone)
                     self.assertNotIn("managedBy", standalone)
 
+    def test_import_uses_effective_bom_parent_and_local_pins_before_nested_imports(self):
+        # Expected versions verified with Maven 3.9.9's model builder.
+        files = {
+            "pom.xml": _project(_gav("root"), _modules("app", "outer", "inner", "parent")),
+            "app/pom.xml": _project(
+                _gav("app"), "<properties><base.version>99</base.version></properties>",
+                _management(_bom("outer")), _dependencies(_dependency(), _dependency(artifact="api")),
+            ),
+            "outer/pom.xml": _project(
+                _parent("parent", "../parent"), _gav("outer"),
+                "<properties><base.version>1.2</base.version></properties>",
+                _management(_bom("inner"), _dependency("4.5", artifact="api")),
+            ),
+            "inner/pom.xml": _project(
+                _gav("inner"), _management(_dependency("3.4", artifact="api"), _dependency("8")),
+            ),
+            "parent/pom.xml": _project(
+                _gav("parent"), "<properties><base.version>1.0</base.version></properties>",
+                _management(_dependency("${base.version}")),
+            ),
+        }
+        with temp_project(files) as root, unittest.mock.patch.object(
+            server, "locate_pom", side_effect=AssertionError("all models are in the reactor")
+        ):
+            scan, audit = _scan_and_audit(root)
+        for out in (scan, audit):
+            self.assertNotIn("partial", out)
+            rows = {r["artifactId"]: r for r in out["dependencies"] if r["module"] == "app"}
+            for artifact, pin in (("lib", "1.2"), ("api", "4.5")):
+                row = rows[artifact]
+                self.assertEqual(row["effectiveVersion"], pin)
+                if out is audit:
+                    self.assertEqual(row["currentVersion"], pin)
+                else:
+                    self.assertIsNone(row["version"])
+                self.assertEqual(row["managedBy"], {
+                    "kind": "bom", "groupId": "g", "artifactId": "outer", "version": "1",
+                })
+
+    def test_type_and_classifier_match_independently_for_local_parent_and_import(self):
+        test = "<type>test-jar</type>"
+        linux = "<classifier>linux</classifier>"
+        fixtures = test + "<classifier>fixtures</classifier>"
+        pins = _management(
+            _dependency("4", extra=fixtures), _dependency("3", extra=linux),
+            _dependency("2", extra=test), _dependency("1"),
+        )
+        deps = _dependencies(
+            _dependency(), _dependency(extra=test), _dependency(extra=linux),
+            _dependency(extra=fixtures), _dependency("9", extra="<classifier>other</classifier>"),
+        )
+        files = {
+            "pom.xml": _project(_gav("root"), _modules("parent", "local", "child", "imported")),
+            "parent/pom.xml": _project(_gav("parent"), pins),
+            "local/pom.xml": _project(_gav("local"), pins, deps),
+            "child/pom.xml": _project(_parent("parent", "../parent"), _gav("child"), deps),
+            "imported/pom.xml": _project(_gav("imported"), _management(_bom("parent")), deps),
+        }
+        with temp_project(files) as root:
+            scan, audit = _scan_and_audit(root)
+        for out in (scan, audit):
+            self.assertNotIn("partial", out)
+            for module in ("local", "child", "imported"):
+                rows = {
+                    (r.get("type", "jar"), r.get("classifier")): r for r in out["dependencies"]
+                    if r["module"] == module and r["artifactId"] == "lib"
+                }
+                self.assertEqual(len(rows), 5)
+                for variant, pin in (
+                    (("jar", None), "1"), (("test-jar", None), "2"),
+                    (("jar", "linux"), "3"), (("test-jar", "fixtures"), "4"),
+                ):
+                    self.assertEqual(rows[variant]["effectiveVersion"], pin)
+                    if out is audit:
+                        self.assertEqual(rows[variant]["currentVersion"], pin)
+                    self.assertEqual(rows[variant]["managedBy"]["kind"], "bom" if module == "imported" else "pom")
+                explicit = rows["jar", "other"]
+                self.assertNotIn("managedBy", explicit)
+                self.assertEqual(explicit["currentVersion" if out is audit else "version"], "9")
+
+    def test_bom_cycle_and_unresolved_override_are_incomplete(self):
+        pom = _project(_management(_bom("outer")), _dependencies(_dependency()))
+        models = {
+            "outer": _project(_gav("outer"), _management(_bom("inner"), _dependency("${missing}"))),
+            "inner": _project(_gav("inner"), _management(_bom("outer"), _dependency("8"))),
+        }
+        with temp_project({"pom.xml": pom}) as root, unittest.mock.patch.object(
+            server, "locate_pom", side_effect=lambda g, a, *args, **kwargs: models[a],
+        ):
+            scan, audit = _scan_and_audit(root)
+        for out in (scan, audit):
+            self.assertTrue(out["partial"])
+            self.assertTrue(any("Cycle in BOM imports" in i["reason"] for i in out["mavenIssues"]))
+            self.assertTrue(any("Unresolved managed version" in i["reason"] for i in out["mavenIssues"]))
+            row = next(r for r in out["dependencies"] if r["artifactId"] == "lib")
+            self.assertNotIn("effectiveVersion", row)
+            self.assertNotIn("currentVersion", row)
+
+    def test_unresolved_bom_coordinates_are_never_requested(self):
+        pom = _project(_management(_bom("${missing}")), _dependencies(_dependency()))
+        with temp_project({"pom.xml": pom}) as root, unittest.mock.patch.object(
+            server, "locate_pom", side_effect=AssertionError("unresolved coordinate")
+        ) as fetch:
+            scan, audit = _scan_and_audit(root)
+        fetch.assert_not_called()
+        for out in (scan, audit):
+            self.assertTrue(out["partial"])
+            self.assertIn("managed dependency coordinates", out["mavenIssues"][0]["reason"])
+            self.assertEqual(len(out["dependencies"]), 1)
+
     def test_mismatched_local_parent_does_not_override_published_parent(self):
         files = {
             "pom.xml": _project(_gav("aggregator"), _modules("a", "b"), _management(_dependency("99"))),

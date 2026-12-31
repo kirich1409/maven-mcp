@@ -706,14 +706,15 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
             )
 
         imported = "<type>pom</type><scope>import</scope>"
+        variant = "<type>test-jar</type><classifier>fixtures</classifier>"
         pom = (
             f"<project>{managed('lib', imported)}"
             "<dependencies><dependency><groupId>com.example</groupId><artifactId>app</artifactId>"
-            "</dependency></dependencies></project>"
+            f"{variant}</dependency></dependencies></project>"
         )
         responses = [
             f"<project>{_RELOCATION}{managed('nested', imported)}</project>",
-            f"<project>{_RELOCATION}{managed('app')}</project>",
+            f"<project>{_RELOCATION}{managed('app', variant)}</project>",
         ]
         with temp_project({"pom.xml": pom}) as root, unittest.mock.patch.object(
             server, "locate_pom", side_effect=responses,

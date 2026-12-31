@@ -37,6 +37,7 @@ version-freshness or vulnerability checking.
    Name any module that was skipped and keep the rows from modules that were read.
    When `version` is null, show `effectiveVersion` if available and name the managing
    POM or imported BOM from `managedBy`. A sibling module can use a different version.
+   Keep different `type` and `classifier` values separate even within one module.
 
 2. Present the inventory grouped by `sourceKind` (`catalog-library` / `catalog-plugin` /
    `module-direct` / `plugins-dsl` / `buildscript-classpath` / `buildsrc` /

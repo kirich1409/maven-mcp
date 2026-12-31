@@ -135,6 +135,8 @@ The reactor walk follows project-level module declarations inside the project ro
 
 For Maven, a module inherits management through its declared `parent` chain. Listing a module under `modules` only includes it in the scan. An explicit dependency version wins. Direct managed pins are applied before imported BOMs. Among pins, and separately among imports, a nearer POM takes precedence and the first matching declaration in that POM wins. A child property can override an inherited version expression. The scanner searches the project for a matching parent or BOM, then uses local caches and the configured repository scope. Unavailable models and unresolved version expressions appear in `mavenIssues`.
 
+A Maven management key includes group, artifact, type and classifier. Scan and audit rows include `type` when it differs from `jar` and `classifier` when present. A test jar and a main jar may have different pins in the same module. Each imported BOM uses its own parent chain and properties. Its direct managed pins win over nested imports even when declared later. `managedBy` identifies the BOM the consumer imported.
+
 For example, when `app/pom.xml` omits a dependency version and `parent/pom.xml` manages it at `1.4`, the scan reports `version: null`, `effectiveVersion: "1.4"` and `managedBy` with `kind: "pom"` and `file: "parent/pom.xml"`. A published parent is identified by its coordinates. For an import, `managedBy.kind` is `bom` and the coordinates identify the imported BOM. The audit uses `1.4` as `currentVersion` for that module and carries the same management fields. Check each module separately before suggesting an edit.
 
 ### `audit_project_dependencies`
