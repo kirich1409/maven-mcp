@@ -28,7 +28,7 @@ dependencies and not for comparing against a *current* version.
 
 3. Present a table: artifact → latest version → stability → resolved-from repo. Entries
    with an `error` are shown separately with the error message — never silently dropped.
-   An omitted `latestVersion` with no `error` means no bare stable was published.
+   An omitted `latestVersion` with no `error` means the responding repositories listed no eligible stable version. Show `repositoryErrors` and `warnings` when present. Keep the tags under `published` separate for each repository. Never replace a missing `latestVersion` with a tag.
 
 ## Constraints and non-goals
 

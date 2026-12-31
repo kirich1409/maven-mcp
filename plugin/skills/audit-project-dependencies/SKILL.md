@@ -29,6 +29,7 @@ hand.
    - For Maven, include every `mavenIssues` path and reason. The audit excludes plugin classpaths and skips profile declarations. With `partial: true`, qualify the totals as covering the rows that could be scanned.
    - Candidate table from `dependencies[]` (`currentVersion`, `currentLine`, `candidates`), grouped by
      `source.kind` like `/check-deps` does. Follow that skill's naming rule. The server does not choose a version. Vulnerability and license fields describe the pin.
+   - Show conflicting `published` tags per `repository`. Apply the naming rule to `candidates` only. Call out `repositoryErrors` and `warnings`. Empty candidates with a failed repository leave the update check incomplete.
    - Vulnerabilities section for any entry with non-empty `vulnerabilities[]`, sorted by
      severity; call out `malicious: true` findings first.
    - When `includeLicenses` was set, a `licenses` section (`summary.byCategory`,

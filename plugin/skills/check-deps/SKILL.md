@@ -52,7 +52,9 @@ Partition audit and compare rows before the upgrade table. Partition `error` fir
 - **buildscript-classpath** — artifact, current, candidates, file; note legacy style
 - **gradle-resolved** — Gradle-resolved direct dependency with no matching build-file provenance
 
-**Current:** no `error` and empty `candidates`. That row is still up to date.
+**Partial lookup:** surface `repositoryErrors` and `warnings`. The available candidates cover only the repositories that answered. Show conflicting `published` tags by `repository` and never use `latest` or `release` to choose a pin. With a partial lookup, skip the all-up-to-date conclusion below.
+
+**Current:** no `error`, no `repositoryErrors` and empty `candidates`. That row is still up to date.
 
 Name one version only when `currentLine` is `release` and `candidates` contains exactly one newer bare stable (`stability` `stable`, `line` `release`, `distance` `patch`) and no other bare stable. Several newer minors, a higher major, a pin whose line is not `release`, or only a newer prerelease: do not name a version from this rule. For a version you might name, read `get_dependency_changes` from the pin to that version and `get_dependency_vulnerabilities` for that version. For AGP, the Kotlin Gradle plugin, Gradle, Spring Boot, or JDK also call `check_version_compatibility`. Missing notes, an unsettled break, or an advisory means ask. Clear ordinary notes and no advisory: you may name that version. Writing the file still waits.
 

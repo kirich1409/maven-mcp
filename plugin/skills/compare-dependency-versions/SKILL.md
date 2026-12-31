@@ -25,7 +25,9 @@ Return the pin and the candidate versions newer than it. The server does not cho
    `version`, `line`, `distance`, and `stability` when present. An omitted `stability`
    is not stable. `summary` is `total` only.
 
-**A row with `error` was not compared.** Show the coordinate and the error. Do not call it "no upgrade". Say no upgrade only when every row has no `error` and empty `candidates`. Do not propose edits in that case.
+**A row with `error` was not compared.** Show the coordinate and the error. Do not call it "no upgrade". Say no upgrade only when every row has no `error`, no `repositoryErrors` and empty `candidates`. Do not propose edits in that case.
+
+Surface `repositoryErrors` and `warnings`. When one repository failed, limit the comparison to those that answered. Report conflicting `published` tags by `repository`. Use the union of listings already represented in `candidates` for the naming rule. Never turn a `latest` or `release` tag into a recommendation.
 
 Name one version only when `currentLine` is `release` and the candidates contain exactly one newer bare stable of that same major.minor and no other bare stable. Otherwise leave the list for the model to read. When `relocatedTo` is present, call `get_latest_version` for the new coordinate. `use` is that coordinate. Candidates on this row stay the old coordinate's versions.
 

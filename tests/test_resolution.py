@@ -332,8 +332,7 @@ class TestMetadataMerge(unittest.TestCase):
         with temp_project({"settings.gradle.kts": _settings(body)}) as root:
             return server.build_resolution_context({"projectPath": root})
 
-    def test_merges_two_repos_latest_is_highest(self):
-        # A[1.0,2.0] + B[3.0] -> merged latest 3.0 (#311).
+    def test_merges_listings_without_making_up_publication_tags(self):
         ctx = self._two_repo_ctx()
         responses = [(200, _meta(["1.0.0", "2.0.0"])), (200, _meta(["3.0.0"]))]
         with unittest.mock.patch(
@@ -341,7 +340,12 @@ class TestMetadataMerge(unittest.TestCase):
         ) as m:
             result = server.fetch_metadata("com.acme", "lib", ctx)
         self.assertEqual(result["versions"], ["1.0.0", "2.0.0", "3.0.0"])
-        self.assertEqual(result["latest"], "3.0.0")
+        self.assertEqual(result["published"], [
+            {"authority": "published", "repository": REPO_A},
+            {"authority": "published", "repository": REPO_B},
+        ])
+        self.assertNotIn("latest", result)
+        self.assertNotIn("release", result)
         self.assertEqual(m.call_count, 2)
 
     def test_single_repo_versions_and_lastupdated_unchanged(self):
@@ -376,17 +380,22 @@ class TestMetadataMerge(unittest.TestCase):
             result = server.fetch_metadata("com.acme", "lib", ctx)
         self.assertEqual(result["versions"], ["1.0.0", "2.0.0", "3.0.0"])
 
-    def test_snapshot_repo_plus_release_repo_release_is_stable(self):
-        # A SNAPSHOT-only repo merged with a release repo: `release` is the stable
-        # one, never the -SNAPSHOT.
+    def test_snapshot_listing_does_not_change_the_other_repository_tags(self):
         ctx = self._two_repo_ctx()
-        responses = [(200, _meta(["2.0.0-SNAPSHOT"])), (200, _meta(["1.5.0"]))]
+        responses = [
+            (200, b"<metadata><versioning><latest>2.0.0-SNAPSHOT</latest>"
+             b"<versions><version>2.0.0-SNAPSHOT</version></versions></versioning></metadata>"),
+            (200, b"<metadata><versioning><release>1.5.0</release>"
+             b"<versions><version>1.5.0</version></versions></versioning></metadata>"),
+        ]
         with unittest.mock.patch(
             "urllib.request.urlopen", side_effect=mock_urlopen(responses)
         ):
             result = server.fetch_metadata("com.acme", "lib", ctx)
-        self.assertEqual(result["release"], "1.5.0")
-        self.assertEqual(result["latest"], "1.5.0")
+        self.assertEqual(result["published"], [
+            {"authority": "published", "repository": REPO_A, "latest": "2.0.0-SNAPSHOT"},
+            {"authority": "published", "repository": REPO_B, "release": "1.5.0"},
+        ])
 
     def test_merged_lastupdated_is_most_recent(self):
         # Both timestamps use the full yyyyMMddHHmmss form so MAX is unambiguous.

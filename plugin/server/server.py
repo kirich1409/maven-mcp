@@ -2132,17 +2132,16 @@ def _repos_for(
 
 
 def _parse_metadata_xml(xml: str, group_id: str, artifact_id: str) -> Dict[str, Any]:
-    versions = re.findall(r"<version>([^<]+)</version>", xml)
-    latest = _extract_tag(xml, "latest")
-    release = _extract_tag(xml, "release")
-    last_updated = _extract_tag(xml, "lastUpdated")
+    xml = _strip_xml_comments(xml)
+    listing = re.search(r"<versions>([\s\S]*?)</versions>", xml)
+    versions = re.findall(r"<version>([^<]+)</version>", listing.group(1)) if listing else []
     return {
         "groupId": group_id,
         "artifactId": artifact_id,
-        "versions": versions,
-        "latest": latest,
-        "release": release,
-        "lastUpdated": last_updated,
+        "versions": [v.strip() for v in versions if v.strip()],
+        "latest": (_extract_tag(xml, "latest") or "").strip() or None,
+        "release": (_extract_tag(xml, "release") or "").strip() or None,
+        "lastUpdated": (_extract_tag(xml, "lastUpdated") or "").strip() or None,
     }
 
 
@@ -2201,7 +2200,7 @@ def _to_resolved_from(entry: Dict[str, Any]) -> Dict[str, Any]:
 # stored. Keyed by metadata URL; bounded so a long-lived stdio process cannot
 # grow it without limit. Honors MAVEN_MCP_CACHE_DISABLE like the disk cache.
 _REPO_FAILURE_MAX = 256
-_repo_failure_cache: Dict[str, Tuple[float, str]] = {}
+_repo_failure_cache: Dict[str, Tuple[float, str, Optional[int]]] = {}
 _repo_failure_lock = threading.Lock()
 # Audit worker → (repository it is blocked on, whether a later declared
 # repository has not been contacted). The collector thread reads this; the
@@ -2216,8 +2215,8 @@ def _cache_disabled() -> bool:
     return os.environ.get("MAVEN_MCP_CACHE_DISABLE", "").lower() in ("1", "true", "yes", "on")
 
 
-def _repo_failure_lookup(url: str) -> Optional[str]:
-    """Return the remembered failure message, or None on miss / expiry."""
+def _repo_failure_lookup(url: str) -> Optional[Tuple[str, Optional[int]]]:
+    """Return the remembered message and HTTP status, or None on miss / expiry."""
     if _cache_disabled():
         return None
     now = _now()
@@ -2225,20 +2224,20 @@ def _repo_failure_lookup(url: str) -> Optional[str]:
         hit = _repo_failure_cache.get(url)
         if hit is None:
             return None
-        ts, message = hit
+        ts, message, status = hit
         if now - ts > TTL_REPO_FAILURE:
             _repo_failure_cache.pop(url, None)
             return None
-        return message
+        return message, status
 
 
-def _repo_failure_remember(url: str, message: str) -> None:
+def _repo_failure_remember(url: str, message: str, status: Optional[int] = None) -> None:
     """Remember a timeout or 5xx. No-op when the disk cache is disabled."""
     if _cache_disabled():
         return
     now = _now()
     with _repo_failure_lock:
-        _repo_failure_cache[url] = (now, message)
+        _repo_failure_cache[url] = (now, message, status)
         if len(_repo_failure_cache) <= _REPO_FAILURE_MAX:
             return
         oldest = sorted(_repo_failure_cache.items(), key=lambda item: item[1][0])
@@ -2455,10 +2454,9 @@ def fetch_metadata(group_id: str, artifact_id: str, ctx: "ResolutionContext") ->
     carries the most-recent value across answering repos. If NO repo answers (all
     404/error) a ``ValueError`` is raised. One queried repo keeps the legacy
     clause; more than one names every queried repo, joined with ``"; "``. An
-    empty repo list keeps the offline / content-filter messages. The single-repo
-    result is identical to the legacy path (union/sort of one ascending set =
-    itself). Intentionally diverges from the retired TS ``resolveAll``: no
-    proxy-dedup.
+    empty repo list keeps the offline / content-filter messages. Each
+    ``published`` observation keeps its repository's own tags. Neither tag
+    adds a version to the listing or participates in candidate selection.
 
     Provenance is per version, not per first HTTP 200. ``_versionSources`` maps
     each version string to the first repo in ``_repos_for`` order that lists it
@@ -2469,7 +2467,7 @@ def fetch_metadata(group_id: str, artifact_id: str, ctx: "ResolutionContext") ->
     repos = _repos_for(group_id, artifact_id, ctx)
     merged_versions: List[str] = []
     last_updated: Optional[str] = None
-    answered = False
+    published: List[Dict[str, str]] = []
     # An empty `repos` list has no entry to set a last_err from — default to an
     # explicit reason instead of leaving this None (which would surface as the
     # confusing "...: None"). Two causes since #320/#294: content/group filtering
@@ -2518,11 +2516,14 @@ def fetch_metadata(group_id: str, artifact_id: str, ctx: "ResolutionContext") ->
                         f"{TOOL_DEADLINE}s tool deadline; "
                         f"later repositories were not queried"
                     )
+                repository_errors.append(_repository_error(entry, None, last_err))
                 break
             if tool_deadline is not None:
                 remembered = _repo_failure_lookup(url)
                 if remembered is not None:
-                    miss_clauses.append(remembered)
+                    message, code = remembered
+                    miss_clauses.append(message)
+                    repository_errors.append(_repository_error(entry, code, message))
                     continue
             # Publish only once the request is about to be sent.
             _note_repo_probe(name, index + 1 < len(repos))
@@ -2556,11 +2557,14 @@ def fetch_metadata(group_id: str, artifact_id: str, ctx: "ResolutionContext") ->
             if status in (200, 404):
                 _repo_failure_forget(url)
         if status == 200:
-            # "answered" is gated on HTTP 200 itself, not on a non-empty
-            # version list — a 200 with empty <versions> still counts as a
-            # reachable repo, matching the legacy first-hit contract.
-            answered = True
             parsed = _parse_metadata_xml(body.decode("utf-8", errors="replace"), group_id, artifact_id)
+            # Even a repository with an empty listing may have publication
+            # tags. A missing tag stays absent regardless of the other hosts.
+            observation = {"authority": "published", "repository": _strip_userinfo(entry["url"])}
+            for tag in ("latest", "release"):
+                if parsed[tag]:
+                    observation[tag] = parsed[tag]
+            published.append(observation)
             # An empty version list claims no later version.
             source = _version_source(entry)
             for version in parsed["versions"]:
@@ -2590,8 +2594,8 @@ def fetch_metadata(group_id: str, artifact_id: str, ctx: "ResolutionContext") ->
             # in memory only — FileCache.set still refuses it. A cached 404
             # is a definitive absence, not a failure to remember.
             if tool_deadline is not None and 500 <= status < 600:
-                _repo_failure_remember(url, clause)
-    if not answered:
+                _repo_failure_remember(url, clause, status)
+    if not published:
         # Empty `repos` keeps the two messages above byte-for-byte. A queried
         # set joins every clause so a 404 names every repo that was asked, not
         # only the last last_err. One queried repo stays byte-identical.
@@ -2604,8 +2608,7 @@ def fetch_metadata(group_id: str, artifact_id: str, ctx: "ResolutionContext") ->
         "groupId": group_id,
         "artifactId": artifact_id,
         "versions": versions,
-        "latest": find_latest_version(versions, "PREFER_STABLE"),
-        "release": find_latest_version(versions, "STABLE_ONLY"),
+        "published": published,
         "lastUpdated": last_updated,
         "_versionSources": version_sources,
         "_repositoryErrors": repository_errors,
@@ -2626,6 +2629,8 @@ def _attach_version_provenance(
     a test double left on the metadata dict. Empty ``warnings`` and
     ``repositoryErrors`` are omitted.
     """
+    if "published" in metadata:
+        result["published"] = metadata["published"]
     sources = metadata.get("_versionSources") or {}
     source = sources.get(version) if isinstance(version, str) else None
     resolved = source.get("resolvedFrom") if source else None
@@ -2637,7 +2642,7 @@ def _attach_version_provenance(
         }
 
     errors = metadata.get("_repositoryErrors") or []
-    published: List[Dict[str, Any]] = []
+    reported_errors: List[Dict[str, Any]] = []
     clauses: List[str] = []
     if source and resolved and resolved.get("viaPublicFallback"):
         clauses.append(
@@ -2647,14 +2652,14 @@ def _attach_version_provenance(
         item: Dict[str, Any] = {"url": err["url"], "message": err["message"]}
         if "status" in err:
             item["status"] = err["status"]
-        published.append(item)
+        reported_errors.append(item)
         if (
             not err.get("is_public_fallback")
             and _declared_repo_status_warns(err.get("status"))
         ):
             clauses.append(f"declared repo {err['url']} returned {err['status']}")
-    if published:
-        result["repositoryErrors"] = published
+    if reported_errors:
+        result["repositoryErrors"] = reported_errors
     if clauses:
         result["warnings"] = ["; ".join(clauses)]
 
@@ -17745,6 +17750,20 @@ _RESOLVED_FROM_SCHEMA: Dict[str, Any] = {
         "viaPublicFallback": {"type": "boolean"},
     },
 }
+_PUBLISHED_SCHEMA: Dict[str, Any] = {
+    "type": "array",
+    "description": "Raw Maven metadata tags per answering repository, in query order.",
+    "items": {
+        "type": "object",
+        "properties": {
+            "authority": {"type": "string", "enum": ["published"]},
+            "repository": {"type": "string"},
+            "latest": {"type": "string"},
+            "release": {"type": "string"},
+        },
+        "required": ["authority", "repository"],
+    },
+}
 _REPOSITORY_ERROR_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -17797,6 +17816,7 @@ _LICENSE_RESULT_SCHEMA: Dict[str, Any] = {
         "source": {"type": ["string", "null"]},
         "error": {"type": "string"},
         "resolvedFrom": _RESOLVED_FROM_SCHEMA,
+        "published": _PUBLISHED_SCHEMA,
         "repositoryErrors": {"type": "array", "items": _REPOSITORY_ERROR_SCHEMA},
         "warnings": _WARNINGS_SCHEMA,
     },
@@ -17856,6 +17876,7 @@ TOOLS: List[Dict[str, Any]] = [
                 },
                 "allVersionsCount": {"type": "integer"},
                 "resolvedFrom": _RESOLVED_FROM_SCHEMA,
+                "published": _PUBLISHED_SCHEMA,
                 "repositoryErrors": {"type": "array", "items": _REPOSITORY_ERROR_SCHEMA},
                 "warnings": _WARNINGS_SCHEMA,
                 "relocatedTo": _GAV_SCHEMA,
@@ -17933,6 +17954,7 @@ TOOLS: List[Dict[str, Any]] = [
                             "latestVersion": {"type": "string"},
                             "stability": {"type": "string", "enum": ["stable"]},
                             "resolvedFrom": _RESOLVED_FROM_SCHEMA,
+                            "published": _PUBLISHED_SCHEMA,
                             "repositoryErrors": {"type": "array", "items": _REPOSITORY_ERROR_SCHEMA},
                             "warnings": _WARNINGS_SCHEMA,
                             "error": {"type": "string"},
@@ -17988,6 +18010,7 @@ TOOLS: List[Dict[str, Any]] = [
                             },
                             "candidates": {"type": "array", "items": _CANDIDATE_SCHEMA},
                             "relocatedTo": _GAV_SCHEMA,
+                            "published": _PUBLISHED_SCHEMA,
                             "repositoryErrors": {"type": "array", "items": _REPOSITORY_ERROR_SCHEMA},
                             "warnings": _WARNINGS_SCHEMA,
                             "error": {"type": "string"},
@@ -18043,6 +18066,7 @@ TOOLS: List[Dict[str, Any]] = [
                 },
                 "repositoryUrl": {"type": "string"},
                 "resolvedFrom": _RESOLVED_FROM_SCHEMA,
+                "published": _PUBLISHED_SCHEMA,
                 "repositoryErrors": {"type": "array", "items": _REPOSITORY_ERROR_SCHEMA},
                 "warnings": _WARNINGS_SCHEMA,
                 "changelogUrl": {"type": "string"},
@@ -18444,6 +18468,7 @@ TOOLS: List[Dict[str, Any]] = [
                             "stability": {"type": ["string", "null"]},
                             "lastPublishedToMaven": {"type": ["string", "null"]},
                             "resolvedFrom": _RESOLVED_FROM_SCHEMA,
+                            "published": _PUBLISHED_SCHEMA,
                             "repositoryErrors": {"type": "array", "items": _REPOSITORY_ERROR_SCHEMA},
                             "warnings": _WARNINGS_SCHEMA,
                             "scorecard": {
@@ -18656,6 +18681,7 @@ TOOLS: List[Dict[str, Any]] = [
                             "usages": {"type": "array"},
                             "module": {"type": ["string", "null"]},
                             "configuration": {"type": ["string", "null"]},
+                            "published": _PUBLISHED_SCHEMA,
                             "repositoryErrors": {"type": "array", "items": _REPOSITORY_ERROR_SCHEMA},
                             "warnings": _WARNINGS_SCHEMA,
                             "vulnerabilities": {"type": "array", "items": {"type": "object"}},

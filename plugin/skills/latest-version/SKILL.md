@@ -34,9 +34,10 @@ The user provides `groupId:artifactId`, for example:
 
 3. Present the tool result:
    - `latestVersion` and `stability` when present
+   - If the user asks about publication or repositories disagree, show each `published` row's `repository`, `latest` and `release` when present. Never substitute a tag for the requested line's `latestVersion`.
    - `allVersionsCount` when useful
    - `resolvedFrom` (which repo listed the selected version; note `viaPublicFallback` if true)
-   - `repositoryErrors` and `warnings` when present
+   - `repositoryErrors` and `warnings` when present. With failed repositories, qualify any match or missing line as limited to those that answered.
    - `relocatedTo` when present — call `get_latest_version` again for that coordinate with the same options. Do not propose adding the old coordinate.
 
    Example:

@@ -18,6 +18,23 @@ A missing field was not computed. `capabilityUnavailable`, `partial: true`, and 
 
 ## Version lookup
 
+### Repository tags and partial results
+
+When metadata is available, `published` lists one observation per answering repository in query order. Each observation carries `authority: "published"`, its redacted `repository` URL and the original `latest` and `release` tags when present. A repository with neither tag still has an entry. A failed request contributes no tags.
+
+For example, a private repository may have received a snapshot after a public release.
+
+```json
+{
+  "published": [
+    {"authority": "published", "repository": "https://packages.example/m2", "latest": "1.2-SNAPSHOT", "release": "1.0"},
+    {"authority": "published", "repository": "https://repo1.maven.org/maven2", "release": "1.1"}
+  ]
+}
+```
+
+Version tools select lines and compute candidates from the union of the `<versions>` lists. Tags alone never add a candidate or choose a pin. Check `repositoryErrors` and `warnings` alongside the result. If one repository failed, even an empty candidate array describes only the repositories that answered.
+
 ### `get_latest_version`
 
 Look up one coordinate without a current pin. Optional `line` defaults to `release`. Optional boolean `includePrereleases` defaults to false. The default selects the newest bare stable or equivalent release alias. Opting in includes known prereleases in version order on the release line. Datestamps are excluded.
