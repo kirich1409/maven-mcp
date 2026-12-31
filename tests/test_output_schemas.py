@@ -677,7 +677,8 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
 
     def test_scan_project_dependencies(self):
         pom = (
-            "<project><dependencies><dependency>"
+            "<project><profiles><profile><id>ci</id></profile></profiles>"
+            "<dependencies><dependency>"
             "<groupId>com.example</groupId><artifactId>lib</artifactId>"
             "<version>1.2.3</version></dependency></dependencies></project>"
         )
@@ -769,6 +770,7 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
     def test_audit_project_dependencies(self):
         pom = (
             "<project>"
+            "<profiles><profile><id>ci</id></profile></profiles>"
             "<repositories><repository><id>nexus</id>"
             "<url>https://nexus.example.com/m2</url></repository></repositories>"
             "<dependencies><dependency>"

@@ -25,7 +25,10 @@ Call **`audit_project_dependencies`** with:
 This single call resolves production dependencies through the project's Gradle wrapper
 (one invocation), merges build-file provenance (catalogs, module paths, plugin DSL), looks
 up latest versions against project repos, and optionally queries OSV. Requires `gradlew` at
-the project root.
+the project root for Gradle. Maven projects use a static POM scan. It excludes plugin
+classpaths and skips profile declarations. Report each `mavenIssues` path and reason,
+even when the filtered list is empty. A partial scan cannot establish that the whole
+project is up to date.
 
 Alternatively, when you only need the declared list first:
 
@@ -76,7 +79,7 @@ report both. Do not replace one with the other.
 
 A versionless row (no `currentVersion`, no lookup) is neither not-checked nor an upgrade. Do not invent an error for it.
 
-**Terminal branch:** print "All dependencies up to date." only when the not-checked set is empty, the upgrade list is empty, and there are no vulnerabilities. Then stop — do not continue to edit steps. Do not print that sentence while any not-checked row exists, even if `summary.upgradeable` is 0.
+**Terminal branch:** print "All dependencies up to date." only when the not-checked set is empty, the scan is complete, the upgrade list is empty, and there are no vulnerabilities. Then stop — do not continue to edit steps. Do not print that sentence while any not-checked row exists, even if `summary.upgradeable` is 0.
 
 **Vulnerabilities:** after upgrade tables, add a **Vulnerabilities** section for every entry
 with non-empty `vulnerabilities`. Use server fields (`id`, `severity`, `summary`,
