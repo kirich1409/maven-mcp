@@ -533,7 +533,7 @@ class TestSearchMavenCentral(unittest.TestCase):
         self.assertEqual(len(result), 2)
         self.assertEqual(result[0]["groupId"], "io.ktor")
         self.assertEqual(result[0]["artifactId"], "ktor-client-core")
-        self.assertEqual(result[0]["latestVersion"], "3.1.1")
+        self.assertEqual(result[0]["indexLatest"], "3.1.1")
         self.assertEqual(result[0]["versionCount"], 50)
 
     def test_respects_limit_and_url_encodes_query(self):

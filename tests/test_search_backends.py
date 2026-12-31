@@ -8,6 +8,7 @@ import json
 import unittest
 import unittest.mock
 import urllib.error
+import urllib.parse
 
 from _helpers import empty_ctx, http_error, mock_urlopen, server
 
@@ -124,10 +125,11 @@ class ParseGavQueryTest(unittest.TestCase):
     def test_keyword_and_solr_field_not_gav(self):
         self.assertEqual(server._parse_gav_query("ktor"), (None, None))
         self.assertEqual(server._parse_gav_query("g:io.ktor"), (None, None))
+        self.assertEqual(server._parse_gav_query("g:a:1"), ("g", "a"))
 
 
 class NexusSearchTest(unittest.TestCase):
-    def test_maps_items_and_aggregates_versions(self):
+    def test_first_component_keeps_its_index_version(self):
         body = {
             "items": [
                 {"group": "io.ktor", "name": "ktor-client-core", "version": "2.0.0"},
@@ -139,15 +141,15 @@ class NexusSearchTest(unittest.TestCase):
             "urllib.request.urlopen",
             side_effect=mock_urlopen([(200, _json(body))]),
         ) as m:
-            results = server.search_nexus(NEXUS_BASE, "ktor", limit=10)
+            results = server.search_nexus(NEXUS_BASE, "ktor", limit=10)["results"]
         url = m.call_args_list[0].args[0].full_url
         self.assertIn("/service/rest/v1/search?", url)
         self.assertIn("format=maven2", url)
         self.assertIn("q=ktor", url)
         self.assertEqual(len(results), 2)
         by_a = {r["artifactId"]: r for r in results}
-        self.assertEqual(by_a["ktor-client-core"]["versionCount"], 2)
-        self.assertEqual(by_a["ktor-client-core"]["latestVersion"], "3.1.1")
+        self.assertNotIn("versionCount", by_a["ktor-client-core"])
+        self.assertEqual(by_a["ktor-client-core"]["indexLatest"], "2.0.0")
         self.assertEqual(by_a["ktor-client-core"]["groupId"], "io.ktor")
 
     def test_coordinate_query_uses_maven_filters(self):
@@ -169,20 +171,20 @@ class NexusSearchTest(unittest.TestCase):
             "urllib.request.urlopen",
             side_effect=mock_urlopen([(200, _json({"items": items}))]),
         ):
-            results = server.search_nexus(NEXUS_BASE, "a", limit=3)
+            results = server.search_nexus(NEXUS_BASE, "a", limit=3)["results"]
         self.assertEqual(len(results), 3)
 
-    def test_non_200_and_transport_yield_empty(self):
+    def test_non_200_and_transport_are_unavailable(self):
         with unittest.mock.patch(
             "urllib.request.urlopen",
-            side_effect=mock_urlopen([(503, b"")]),
+            side_effect=mock_urlopen([(503, b"")] * server.HTTP_MAX_ATTEMPTS),
         ):
-            self.assertEqual(server.search_nexus(NEXUS_BASE, "x"), [])
+            self.assertEqual(server.search_nexus(NEXUS_BASE, "x")["capabilityUnavailable"], "unreachable")
         with unittest.mock.patch(
             "urllib.request.urlopen",
-            side_effect=mock_urlopen([urllib.error.URLError("down")]),
+            side_effect=mock_urlopen([urllib.error.URLError("down")] * server.HTTP_MAX_ATTEMPTS),
         ):
-            self.assertEqual(server.search_nexus(NEXUS_BASE, "x"), [])
+            self.assertEqual(server.search_nexus(NEXUS_BASE, "x")["capabilityUnavailable"], "unreachable")
 
 
 class ArtifactorySearchTest(unittest.TestCase):
@@ -209,7 +211,7 @@ class ArtifactorySearchTest(unittest.TestCase):
         ) as m:
             results = server.search_artifactory(
                 ARTIFACTORY_BASE, "org.acme:artifact", limit=10
-            )
+            )["results"]
         url = m.call_args_list[0].args[0].full_url
         self.assertIn("/api/search/gavc?", url)
         self.assertIn("g=org.acme", url)
@@ -217,8 +219,8 @@ class ArtifactorySearchTest(unittest.TestCase):
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0]["groupId"], "org.acme")
         self.assertEqual(results[0]["artifactId"], "artifact")
-        self.assertEqual(results[0]["versionCount"], 2)
-        self.assertEqual(results[0]["latestVersion"], "2.0.0")
+        self.assertNotIn("versionCount", results[0])
+        self.assertEqual(results[0]["indexLatest"], "1.0.0")
 
     def test_keyword_uses_aql_post(self):
         body = {
@@ -234,7 +236,7 @@ class ArtifactorySearchTest(unittest.TestCase):
             "urllib.request.urlopen",
             side_effect=mock_urlopen([(200, _json(body))]),
         ) as m:
-            results = server.search_artifactory(ARTIFACTORY_BASE, "ktor", limit=10)
+            results = server.search_artifactory(ARTIFACTORY_BASE, "ktor", limit=10)["results"]
         req = m.call_args_list[0].args[0]
         self.assertIn("/api/search/aql", req.full_url)
         self.assertEqual(req.get_method(), "POST")
@@ -242,7 +244,7 @@ class ArtifactorySearchTest(unittest.TestCase):
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0]["artifactId"], "ktor-client-core")
         self.assertEqual(results[0]["groupId"], "io.ktor")
-        self.assertEqual(results[0]["latestVersion"], "3.1.1")
+        self.assertEqual(results[0]["indexLatest"], "3.1.1")
 
     def test_aql_limit_bounded(self):
         with unittest.mock.patch(
@@ -251,6 +253,153 @@ class ArtifactorySearchTest(unittest.TestCase):
         ) as m:
             server.search_artifactory(ARTIFACTORY_BASE, "lib", limit=2)
         self.assertIn(b".limit(10)", m.call_args_list[0].args[0].data)
+
+
+class IndexPageTest(unittest.TestCase):
+    def _search(self, backend, pages, *, limit=10, query="okhttp"):
+        ctx = empty_ctx() if backend == "central" else _closed_ctx(
+            NEXUS_BASE if backend == "nexus" else ARTIFACTORY_BASE
+        )
+        with unittest.mock.patch.object(server, "_sleep"), unittest.mock.patch(
+            "urllib.request.urlopen", side_effect=mock_urlopen(pages),
+        ) as opened:
+            out = server.search_artifacts_with_backend(query, limit, ctx, backend)
+        self.assertEqual(out["searchBackend"], backend)
+        self.assertLessEqual(len(out["results"]), limit)
+        for hit in out["results"]:
+            self.assertFalse({"latestVersion", "latest", "release", "published"} & hit.keys())
+        return out, [call.args[0] for call in opened.call_args_list]
+
+    @staticmethod
+    def _params(request):
+        return urllib.parse.parse_qs(urllib.parse.urlsplit(request.full_url).query)
+
+    def test_central_pages_follow_num_found_without_reranking(self):
+        first = {"g": "org.wso2.orbit.com.squareup.okhttp", "a": "okhttp",
+                 "latestVersion": "4.12.0.wso2v5"}
+        second = {"g": "com.squareup.okhttp3", "a": "okhttp",
+                  "latestVersion": "5.0-RC1", "versionCount": 97}
+        pages = [(200, _json({"response": {"docs": [d], "numFound": 2}}))
+                 for d in (first, second)]
+        out, calls = self._search("central", pages, limit=2)
+        self.assertFalse(out["truncated"])
+        self.assertEqual(out["results"], [
+            {"groupId": first["g"], "artifactId": "okhttp", "indexLatest": "4.12.0.wso2v5"},
+            {"groupId": second["g"], "artifactId": "okhttp", "indexLatest": "5.0-RC1",
+             "versionCount": 97},
+        ])
+        self.assertEqual(self._params(calls[1])["start"], ["1"])
+        limited, calls = self._search("central", pages[:1], limit=1)
+        self.assertTrue(limited["truncated"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(limited["results"], out["results"][:1])
+
+    def test_central_zero_progress_with_more_hits_is_truncated(self):
+        page = {"response": {"docs": [], "numFound": 2}}
+        out, calls = self._search("central", [(200, _json(page))])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(out["results"], [])
+        self.assertTrue(out["truncated"])
+        self.assertNotIn("capabilityUnavailable", out)
+
+    def test_nexus_continuation_is_opaque_and_counts_unique_coordinates(self):
+        first = {"group": "g", "name": "a", "version": "0.9-RC1", "versionCount": 12}
+        token = "x+/=&?z"
+        pages = [
+            (200, _json({"items": [first], "continuationToken": token})),
+            (200, _json({"items": [{**first, "version": "2"}], "continuationToken": "more"})),
+            (200, _json({"items": [{"group": "g", "name": "b", "version": "1"}],
+                         "continuationToken": None})),
+        ]
+        out, calls = self._search("nexus", pages, limit=2)
+        self.assertEqual([self._params(c).get("continuationToken") for c in calls],
+                         [None, [token], ["more"]])
+        self.assertEqual(out["results"], [
+            {"groupId": "g", "artifactId": "a", "indexLatest": "0.9-RC1", "versionCount": 12},
+            {"groupId": "g", "artifactId": "b", "indexLatest": "1"},
+        ])
+        self.assertFalse(out["truncated"])
+        limited, calls = self._search("nexus", pages[:1], limit=1)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(limited["truncated"])
+
+    def test_cyclic_and_unproductive_continuations_are_bounded(self):
+        page = (200, _json({"items": [], "continuationToken": "repeat"}))
+        out, calls = self._search("nexus", [page, page])
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(out["truncated"])
+        self.assertNotIn("capabilityUnavailable", out)
+        with unittest.mock.patch.object(server, "_MAX_SEARCH_PAGES", 1):
+            limited, calls = self._search("nexus", [page])
+        self.assertTrue(limited["truncated"])
+        self.assertEqual(len(calls), 1)
+
+    def test_aql_uses_raw_offsets_and_index_order(self):
+        items = [{"repo": "libs", "path": "com/acme/a/2", "name": "a-2.jar"},
+                 {"repo": "libs", "path": "com/acme/a/5", "name": "a-5.pom"}]
+        tail = [{"repo": "libs", "path": "com/acme/b/3", "name": "b-3.jar"}]
+        pages = [(200, _json({"results": part, "range": {"total": 3}}))
+                 for part in (items, tail)]
+        out, calls = self._search("artifactory", pages, limit=2)
+        self.assertIn(b".offset(0)", calls[0].data)
+        self.assertIn(b".offset(2)", calls[1].data)
+        self.assertFalse(out["truncated"])
+        self.assertEqual([row["indexLatest"] for row in out["results"]], ["2", "3"])
+        self.assertTrue(all("versionCount" not in row for row in out["results"]))
+        limited, calls = self._search("artifactory", pages[:1], limit=1)
+        self.assertTrue(limited["truncated"])
+        self.assertEqual(len(calls), 1)
+
+    def test_managers_and_central_parse_ga_gav_and_group_fields_consistently(self):
+        for backend, page in (
+            ("central", {"response": {"docs": []}}), ("nexus", {"items": []}),
+            ("artifactory", {"results": []}),
+        ):
+            for query in ("io.ktor:ktor", "io.ktor:ktor:2.99", "g:io.ktor"):
+                with self.subTest(backend=backend, query=query):
+                    out, calls = self._search(backend, [(200, _json(page))], query=query)
+                    self.assertEqual(out["results"], [])
+                    self.assertNotIn("capabilityUnavailable", out)
+                    self.assertFalse(out["truncated"])
+                    q = self._params(calls[0])
+                    self.assertNotIn("2.99", calls[0].full_url)
+                    field_only = query.startswith("g:")
+                    if backend == "central":
+                        self.assertEqual(q["q"], ['g:io.ktor' if field_only else 'g:"io.ktor" AND a:"ktor"'])
+                    elif backend == "nexus":
+                        self.assertEqual(q["maven.groupId"], ["io.ktor"])
+                        self.assertEqual(q.get("maven.artifactId"), None if field_only else ["ktor"])
+                    else:
+                        self.assertEqual(q["g"], ["io.ktor"])
+                        self.assertEqual(q.get("a"), None if field_only else ["ktor"])
+
+    def test_provider_failures_are_distinct_from_misses_even_on_later_pages(self):
+        for backend, page in (
+            ("central", {"response": {"numFound": 3, "docs": [{"g": "g", "a": "a"}]}}),
+            ("nexus", {"items": [{"group": "g", "name": "a"}], "continuationToken": "t"}),
+            ("artifactory", {"range": {"total": 3},
+                             "results": [{"path": "g/a/1", "name": "a-1.jar"}]}),
+        ):
+            for response, capability in (
+                ((403, b""), "blocked"), ((429, b""), "rate_limited"),
+                ((503, b""), "unreachable"), (urllib.error.URLError("lost"), "unreachable"),
+            ):
+                with self.subTest(backend=backend, capability=capability):
+                    failures = [response] * server.HTTP_MAX_ATTEMPTS
+                    missing, _ = self._search(backend, failures)
+                    self.assertEqual(missing["results"], [])
+                    self.assertEqual(missing["capabilityUnavailable"], capability)
+                    partial, _ = self._search(backend, [(200, _json(page)), *failures])
+                    self.assertEqual(partial["results"][0]["artifactId"], "a")
+                    self.assertEqual(partial["capabilityUnavailable"], capability)
+                    self.assertTrue(partial["truncated"])
+
+    def test_malformed_success_never_means_rate_limiting(self):
+        for backend in ("central", "nexus", "artifactory"):
+            with self.subTest(backend=backend), unittest.mock.patch.object(server._logger, "warning"):
+                out, _ = self._search(backend, [(200, b"not-json")])
+                self.assertEqual(out["results"], [])
+                self.assertNotIn("capabilityUnavailable", out)
 
 
 class SearchRoutingTest(unittest.TestCase):
@@ -290,7 +439,7 @@ class SearchRoutingTest(unittest.TestCase):
         ) as m:
             out = server.search_artifacts_with_backend("lib", 10, ctx, "auto")
         self.assertEqual(out["searchBackend"], "nexus")
-        self.assertEqual(out["results"][0]["latestVersion"], "1.2.3")
+        self.assertEqual(out["results"][0]["indexLatest"], "1.2.3")
         self.assertIn("nexus.example.com/service/rest/v1/search", m.call_args_list[0].args[0].full_url)
 
     def test_closed_artifactory_auto(self):
@@ -313,7 +462,7 @@ class SearchRoutingTest(unittest.TestCase):
                 "com.example:lib", 10, ctx, "auto"
             )
         self.assertEqual(out["searchBackend"], "artifactory")
-        self.assertEqual(out["results"][0]["latestVersion"], "9.0")
+        self.assertEqual(out["results"][0]["indexLatest"], "9.0")
 
     def test_explicit_override(self):
         # Force artifactory against a nexus-shaped URL — override wins.

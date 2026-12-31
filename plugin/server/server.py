@@ -11877,7 +11877,7 @@ def get_eol_status(
 # ---------------------------------------------------------------------------
 
 def _search_capability_for_status(status: int) -> str:
-    """Map a definitive non-200 Maven Central search response to a PRECISE
+    """Map a definitive non-200 index response to a PRECISE
     capability reason (#416 polish). By the time a caller sees this status,
     ``_request_with_retry`` has already exhausted ``HTTP_MAX_ATTEMPTS`` on a
     retryable 429/5xx, so this is a DEFINITIVE final answer, never a
@@ -11914,8 +11914,8 @@ def _search_capability_for_status(status: int) -> str:
 # access to this host; parallelizing verify_coordinates' per-coordinate loop
 # at the full executor width would let up to 8 coordinates hammer Solr at
 # once and undermine that assumption. Acquired inside BOTH low-level
-# functions that build a SEARCH_API request (_search_maven_central_with_
-# capability and _fetch_gav_timestamp) — not just at verify_coordinates' two
+# functions that build a SEARCH_API request (_central_search and
+# _fetch_gav_timestamp) — not just at verify_coordinates' two
 # call sites — so every current and future caller against this host is
 # covered automatically; repo-metadata probes (fetch_metadata/fetch_pom/etc,
 # a different host per coordinate) are unaffected and keep the full
@@ -11924,68 +11924,120 @@ MAX_CONCURRENT_SOLR_CALLS = 2
 _SOLR_SEMAPHORE = threading.Semaphore(MAX_CONCURRENT_SOLR_CALLS)
 
 
+# A broken index can repeat a continuation token forever, or return an
+# unbounded sequence of distinct tokens without ever producing another GA.
+_MAX_SEARCH_PAGES = 100
+
+
+def _index_hit(group: Any, artifact: Any, version: Any, count: Any) -> Dict[str, Any]:
+    """Report only index evidence. Never infer a version count from a page."""
+    if not (isinstance(group, str) and group and isinstance(artifact, str) and artifact):
+        return {}
+    hit: Dict[str, Any] = {"groupId": group, "artifactId": artifact}
+    if isinstance(version, str) and version:
+        hit["indexLatest"] = version
+    if type(count) is int and count >= 0:
+        hit["versionCount"] = count
+    return hit
+
+
+def _search_index(
+    backend: str,
+    limit: int,
+    fetch: Callable[[str], Tuple[int, bytes]],
+    parse: Callable[[Dict, str], Tuple[List[Dict], str]],
+    *,
+    single_page: bool = False,
+) -> Dict[str, Any]:
+    """Retain the first row of each GA, including across page boundaries."""
+    hits: List[Dict] = []
+    result: Dict[str, Any] = {"results": hits, "searchBackend": backend, "truncated": False}
+    seen: Set[Tuple[str, str]] = set()
+    # Solr's implicit first page is offset zero. An empty page with a
+    # positive numFound must stop as truncated instead of repeating it.
+    cursors: Set[str] = {"0"} if backend == "central" else set()
+    cursor = ""
+    while True:
+        cursors.add(cursor)
+        try:
+            status, body = fetch(cursor)
+        except (OSError, http.client.HTTPException):
+            # Keep completed pages. Never log a manager URL or its token.
+            result["capabilityUnavailable"] = "unreachable"
+            result["truncated"] = bool(cursor)
+            break
+        if status != 200:
+            result["capabilityUnavailable"] = _search_capability_for_status(status)
+            result["truncated"] = bool(cursor)
+            break
+        try:
+            payload = json.loads(body)
+            if not isinstance(payload, dict):
+                raise ValueError("expected an object")
+            rows, next_cursor = parse(payload, cursor)
+        except (ValueError, RecursionError):
+            # A malformed HTTP 200 does not establish a transport failure.
+            _logger.warning("%s search returned a malformed response", backend)
+            result["truncated"] = bool(cursor)
+            break
+        for row in rows:
+            if not row:
+                continue
+            key = row["groupId"], row["artifactId"]
+            if key in seen:
+                continue
+            if len(hits) >= limit:
+                result["truncated"] = True
+                break
+            seen.add(key)
+            hits.append(row)
+        if not next_cursor:
+            break
+        if (len(hits) >= limit or single_page or next_cursor in cursors
+                or len(cursors) >= _MAX_SEARCH_PAGES):
+            result["truncated"] = True
+            break
+        cursor = next_cursor
+    return result
+
+
+def _central_search(
+    query: str, limit: int, *, use_cache: bool = True, single_page: bool = False,
+) -> Dict[str, Any]:
+    def fetch(cursor: str) -> Tuple[int, bytes]:
+        url = f"{SEARCH_API}?q={urllib.parse.quote(query)}&rows={limit}&wt=json"
+        if cursor:
+            url += f"&start={cursor}"
+        with _SOLR_SEMAPHORE:
+            return http_get_cached(url, TTL_SEARCH) if use_cache else http_get(url)
+
+    def parse(data: Dict, cursor: str) -> Tuple[List[Dict], str]:
+        response = data.get("response")
+        if not isinstance(response, dict) or not isinstance(response.get("docs"), list):
+            raise ValueError("missing Solr response.docs")
+        docs = response["docs"]
+        rows = [
+            _index_hit(d.get("g"), d.get("a"), d.get("latestVersion"), d.get("versionCount"))
+            for d in docs if isinstance(d, dict)
+        ]
+        end = int(cursor or 0) + len(docs)
+        total = response.get("numFound")
+        more = type(total) is int and end < total
+        return rows, str(end) if more else ""
+
+    return _search_index("central", limit, fetch, parse, single_page=single_page)
+
+
 def _search_maven_central_with_capability(
     query: str, limit: int = 10, use_cache: bool = True
 ) -> Tuple[List[Dict], Optional[str]]:
-    """Like ``search_maven_central`` but also reports a capability signal (#416)
-    so a blocked/rate-limited search is never silently indistinguishable from a
-    genuine zero-result search.
-
-    Returns ``(results, capability)``. ``capability`` is precise (see
-    ``_search_capability_for_status``): ``"rate_limited"`` for a persistent
-    429, ``"blocked"`` for a definitive 403 lockout, ``"unreachable"`` for any
-    other non-200 (5xx) or a transport exception (`urllib.error.URLError` /
-    `socket.timeout`) after every retry attempt. ``None`` on success,
-    including a legitimate empty result set — and ALSO on a 200 whose body
-    fails to parse: a malformed-but-200 response is a PARSE bug, never a
-    rate-limit/block signal, and must degrade to the same empty-results,
-    no-capability outcome this had before #416 (logged via ``_logger``, never
-    raised, never folded into the capability path). Never raises.
-    """
-    try:
-        url = f"{SEARCH_API}?q={urllib.parse.quote(query)}&rows={limit}&wt=json"
-        # R2b: bound CONCURRENT access to this host specifically (see
-        # _SOLR_SEMAPHORE) — held only across the network round-trip itself.
-        with _SOLR_SEMAPHORE:
-            status, body = http_get_cached(url, TTL_SEARCH) if use_cache else http_get(url)
-    except (urllib.error.URLError, socket.timeout) as e:
-        # Transport failure after every retry attempt -- the search backend
-        # could not be reached at all.
-        _logger.warning("search_maven_central: request failed: %s", e)
-        return [], "unreachable"
-    if status != 200:
-        return [], _search_capability_for_status(status)
-    try:
-        data = json.loads(body)
-        docs = data.get("response", {}).get("docs", [])
-        results = [
-            {
-                "groupId": d.get("g", ""),
-                "artifactId": d.get("a", ""),
-                "latestVersion": d.get("latestVersion", ""),
-                "versionCount": d.get("versionCount", 0),
-            }
-            for d in docs
-        ]
-    except Exception as e:
-        # A 200 with a malformed/unexpected-shape body is a PARSE bug, not a
-        # rate-limit/block signal -- log it and degrade to the pre-#416
-        # empty-results, no-capability outcome. Never crash the search.
-        _logger.warning("search_maven_central: malformed response body: %s", e)
-        return [], None
-    return results, None
+    """One raw Solr query for the bounded verify_coordinates heuristics."""
+    out = _central_search(query, limit, use_cache=use_cache, single_page=True)
+    return out["results"], out.get("capabilityUnavailable")
 
 
 def search_maven_central(query: str, limit: int = 10, use_cache: bool = True) -> List[Dict]:
-    """Did-you-mean / suggestion search against Maven Central Solr.
-
-    Kept as a bare ``List[Dict]`` for its existing callers (verify_coordinates'
-    did-you-mean suggestions and the #322 Layer 2 heuristics), which already
-    treat a search failure as a silent degrade-to-nothing by design. A caller
-    that needs to distinguish "genuinely zero results" from "search failed /
-    rate-limited" (search_artifacts_with_backend, #416) uses
-    ``_search_maven_central_with_capability`` instead.
-    """
+    """Best-effort suggestions. The verification hook never walks index pages."""
     return _search_maven_central_with_capability(query, limit, use_cache)[0]
 
 
@@ -11996,7 +12048,7 @@ def _fetch_gav_timestamp(group_id: str, artifact_id: str, version: str) -> Optio
 
     NOT a call site against `search_maven_central()`: that helper hard-codes an
     implicit-default-core request and its response transform only extracts
-    g/a/latestVersion/versionCount -- it has no `core` param and would silently
+    g/a/indexLatest/versionCount -- it has no `core` param and would silently
     drop `timestamp` even if Solr returned it. This is different request shape
     against the same host, hence a new function.
 
@@ -12205,68 +12257,24 @@ def _search_auth_headers(base_url: str) -> Dict[str, str]:
 
 
 def _parse_gav_query(query: str) -> Tuple[Optional[str], Optional[str]]:
-    """Split ``group:artifact`` / ``g:a:v`` into (groupId, artifactId); else (None, None)."""
-    q = query.strip()
-    if ":" not in q:
+    """Recognize a GA or GAV, leaving single-letter index fields intact."""
+    parts = [part.strip() for part in query.split(":")]
+    if len(parts) not in (2, 3) or not all(parts):
         return None, None
-    parts = [p.strip() for p in q.split(":")]
-    if len(parts) >= 2 and parts[0] and parts[1]:
-        # Reject bare Solr-style field queries like ``g:io.ktor`` only when the
-        # left side is a single-letter Solr field — treat those as keyword.
-        if len(parts[0]) == 1 and parts[0].isalpha():
-            return None, None
-        return parts[0], parts[1]
-    return None, None
+    if len(parts) == 2 and len(parts[0]) == 1 and parts[0].isalpha():
+        return None, None
+    return parts[0], parts[1]
 
 
-def _aggregate_ga_versions(
-    rows: List[Tuple[str, str, str]],
-    limit: int,
-) -> List[Dict[str, Any]]:
-    """Collapse (groupId, artifactId, version) rows into SearchArtifact dicts."""
-    buckets: Dict[Tuple[str, str], List[str]] = {}
-    order: List[Tuple[str, str]] = []
-    for g, a, v in rows:
-        if not g or not a:
-            continue
-        key = (g, a)
-        if key not in buckets:
-            buckets[key] = []
-            order.append(key)
-        if v and v not in buckets[key]:
-            buckets[key].append(v)
-    out: List[Dict[str, Any]] = []
-    for key in order:
-        versions = buckets[key]
-        # Prefer semver-ish ordering via compare_versions when possible.
-        try:
-            versions_sorted = sorted(
-                versions, key=functools.cmp_to_key(compare_versions)
-            )
-        except Exception:
-            versions_sorted = list(versions)
-        latest = find_bare_stable(versions_sorted) if versions_sorted else None
-        row: Dict[str, Any] = {
-            "groupId": key[0],
-            "artifactId": key[1],
-            "versionCount": len(versions_sorted),
-        }
-        if latest:
-            row["latestVersion"] = latest
-        out.append(row)
-        if len(out) >= limit:
-            break
-    return out
-
-
-def _map_nexus_search_items(items: List[Dict[str, Any]], limit: int) -> List[Dict[str, Any]]:
-    rows: List[Tuple[str, str, str]] = []
-    for item in items:
-        g = str(item.get("group") or "")
-        a = str(item.get("name") or "")
-        v = str(item.get("version") or "")
-        rows.append((g, a, v))
-    return _aggregate_ga_versions(rows, limit)
+def _search_filters(query: str) -> Dict[str, str]:
+    """Parse once for all backends. Coordinate lookups ignore the version."""
+    group, artifact = _parse_gav_query(query)
+    if group and artifact:
+        return {"g": group, "a": artifact}
+    field = re.fullmatch(r'([a-zA-Z]):\s*"?([^":]+)"?', query.strip())
+    if field:
+        return {field[1]: field[2].strip()}
+    return {}
 
 
 def search_nexus(
@@ -12274,32 +12282,38 @@ def search_nexus(
     query: str,
     limit: int = 10,
     headers: Optional[Dict[str, str]] = None,
-) -> List[Dict[str, Any]]:
-    """Search Nexus 3 ``GET /service/rest/v1/search`` (format=maven2)."""
-    root = _nexus_api_root(base_url)
-    g, a = _parse_gav_query(query)
-    params: List[Tuple[str, str]] = [("format", "maven2")]
-    if g and a:
-        params.append(("maven.groupId", g))
-        params.append(("maven.artifactId", a))
-    else:
-        # Free-text ``q`` plus name match — Nexus accepts either; ``q`` covers
-        # keyword discovery that GAV filters cannot.
-        params.append(("q", query))
-        params.append(("name", query))
-    url = root + "/service/rest/v1/search?" + urllib.parse.urlencode(params)
+) -> Dict[str, Any]:
+    """Follow Nexus component pages, keeping the index's first row per GA."""
+    url = _nexus_api_root(base_url) + "/service/rest/v1/search?"
     hdrs = headers if headers is not None else _search_auth_headers(base_url)
-    try:
-        status, body = http_get(url, hdrs)
-        if status != 200:
-            return []
-        data = json.loads(body)
-        items = data.get("items") or []
-        if not isinstance(items, list):
-            return []
-        return _map_nexus_search_items(items, limit)
-    except Exception:
-        return []
+    filters = _search_filters(query)
+    fields = {
+        "g": "maven.groupId", "a": "maven.artifactId", "v": "version",
+        "p": "maven.extension", "l": "maven.classifier",
+    }
+    params = {"format": "maven2"}
+    if filters and all(key in fields for key in filters):
+        params.update({fields[key]: value for key, value in filters.items()})
+    else:
+        params["q"] = query
+
+    def fetch(cursor: str) -> Tuple[int, bytes]:
+        page = {**params, "continuationToken": cursor} if cursor else params
+        return http_get(url + urllib.parse.urlencode(page), hdrs)
+
+    def parse(data: Dict, cursor: str) -> Tuple[List[Dict], str]:
+        items = data.get("items")
+        token = data.get("continuationToken") or ""
+        if not isinstance(items, list) or not isinstance(token, str):
+            raise ValueError("invalid Nexus search page")
+        rows = [
+            _index_hit(item.get("group"), item.get("name"),
+                       item.get("latestVersion") or item.get("version"), item.get("versionCount"))
+            for item in items if isinstance(item, dict)
+        ]
+        return rows, token
+
+    return _search_index("nexus", limit, fetch, parse)
 
 
 def _parse_artifactory_storage_uri(uri: str) -> Optional[Tuple[str, str, str]]:
@@ -12330,78 +12344,60 @@ def _parse_artifactory_storage_uri(uri: str) -> Optional[Tuple[str, str, str]]:
     return group_id, artifact_id, version
 
 
-def _map_artifactory_gavc_results(payload: Dict[str, Any], limit: int) -> List[Dict[str, Any]]:
-    rows: List[Tuple[str, str, str]] = []
-    for item in payload.get("results") or []:
-        if not isinstance(item, dict):
-            continue
-        uri = item.get("uri") or item.get("downloadUri") or item.get("downloadUrl") or ""
-        parsed = _parse_artifactory_storage_uri(str(uri))
-        if parsed:
-            rows.append(parsed)
-            continue
-        # specific=true style may omit path group — skip incomplete rows
-    return _aggregate_ga_versions(rows, limit)
-
-
-def _map_artifactory_aql_results(payload: Dict[str, Any], limit: int) -> List[Dict[str, Any]]:
-    rows: List[Tuple[str, str, str]] = []
-    for item in payload.get("results") or []:
-        if not isinstance(item, dict):
-            continue
-        # AQL item: repo, path, name, ...
-        path = str(item.get("path") or "")
-        name = str(item.get("name") or "")
-        repo = str(item.get("repo") or "repo")
-        fake = f"https://example.invalid/artifactory/api/storage/{repo}/{path}/{name}"
-        parsed = _parse_artifactory_storage_uri(fake)
-        if parsed:
-            rows.append(parsed)
-    return _aggregate_ga_versions(rows, limit)
-
-
-def _aql_escape(value: str) -> str:
-    """Escape a value for inclusion in an AQL string literal."""
-    return value.replace("\\", "\\\\").replace('"', '\\"')
-
-
 def search_artifactory(
     base_url: str,
     query: str,
     limit: int = 10,
     headers: Optional[Dict[str, str]] = None,
-) -> List[Dict[str, Any]]:
-    """Search Artifactory via GAVC (coordinate) or AQL (keyword)."""
+) -> Dict[str, Any]:
+    """Use GAVC for coordinate fields and offset-based AQL for discovery."""
     root = _artifactory_api_root(base_url)
     hdrs = headers if headers is not None else _search_auth_headers(base_url)
-    g, a = _parse_gav_query(query)
-    try:
-        if g and a:
-            params = urllib.parse.urlencode({"g": g, "a": a})
-            url = f"{root}/api/search/gavc?{params}"
-            status, body = http_get(url, hdrs)
-            if status != 200:
-                return []
-            return _map_artifactory_gavc_results(json.loads(body), limit)
-        # Keyword: match artifact name (and path segment) via AQL.
-        esc = _aql_escape(query)
-        # Bound result fan-out — Wave 0: never unbounded. Fetch extra rows so
-        # GA aggregation still fills ``limit`` after collapsing versions.
-        aql_limit = max(limit * 5, limit)
+    filters = _search_filters(query)
+    gavc = bool(filters) and filters.keys() <= {"g", "a", "v", "c"}
+    page_size = 5 * limit  # Multiple files and versions can describe one hit.
+
+    def fetch(cursor: str) -> Tuple[int, bytes]:
+        if gavc:
+            params = {**filters, "offset": cursor} if cursor else filters
+            return http_get(f"{root}/api/search/gavc?" + urllib.parse.urlencode(params), hdrs)
+        pattern = {"$match": f"*{query}*"}
+        criteria = {"$or": [{"name": pattern}, {"path": pattern}]}
         aql = (
-            'items.find({"$or":[{"name":{"$match":"*%s*"}},'
-            '{"path":{"$match":"*%s*"}}]}).include("name","repo","path")'
-            ".limit(%d)" % (esc, esc, aql_limit)
+            f'items.find({json.dumps(criteria)}).include("name","repo","path")'
+            f'.offset({cursor or "0"}).limit({page_size})'
         )
-        url = f"{root}/api/search/aql"
-        status, body = http_post_bytes(
-            url, aql.encode("utf-8"), "text/plain", headers=hdrs
+        return http_post_bytes(
+            f"{root}/api/search/aql", aql.encode("utf-8"), "text/plain", headers=hdrs,
         )
-        if status != 200:
-            return []
-        return _map_artifactory_aql_results(json.loads(body), limit)
-    except Exception:
-        return []
+
+    def parse(data: Dict, cursor: str) -> Tuple[List[Dict], str]:
+        items = data.get("results")
+        if not isinstance(items, list):
+            raise ValueError("missing Artifactory results")
+        rows = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if gavc:
+                uri = item.get("uri") or item.get("downloadUri") or item.get("downloadUrl")
+            else:
+                uri = "/api/storage/{}/{}/{}".format(
+                    item.get("repo") or "repo", item.get("path") or "", item.get("name") or "",
+                )
+            parsed = _parse_artifactory_storage_uri(uri) if isinstance(uri, str) else None
+            if parsed:
+                group, artifact, version = parsed
+                rows.append(_index_hit(group, artifact, version, item.get("versionCount")))
+        # Use the count of raw index entries, never the number of unique GAs.
+        # A regular GAVC response has no continuation. AQL exposes range.total.
+        page_range = data.get("range")
+        total = page_range.get("total") if isinstance(page_range, dict) else None
+        end = int(cursor or 0) + len(items)
+        more = end < total if type(total) is int else not gavc and len(items) == page_size
+        return rows, str(end) if items and more else ""
+
+    return _search_index("artifactory", limit, fetch, parse)
 
 
 def search_artifacts_with_backend(
@@ -12410,75 +12406,35 @@ def search_artifacts_with_backend(
     ctx: "ResolutionContext",
     repository_type: str = "auto",
 ) -> Dict[str, Any]:
-    """Route ``search_artifacts`` to Solr / Nexus / Artifactory.
+    """Route to a configured manager in closed mode, or to public Solr."""
+    def unavailable(reason: str) -> Dict[str, Any]:
+        return {
+            "results": [], "truncated": False,
+            "searchBackendUnavailable": f"search backend not available: {reason}",
+        }
 
-    Returns ``{results, searchBackend?}`` or empty results with
-    ``searchBackendUnavailable`` when no usable backend exists (non-fatal).
-    """
-    rtype = _normalize_search_backend(repository_type)
-    base = _search_manager_base(ctx)
-    closed = _closed_search_mode(ctx)
-
-    def _unavailable(msg: str) -> Dict[str, Any]:
-        return {"results": [], "searchBackendUnavailable": msg}
-
-    # Explicit central — public Solr (unless offline with no override path).
-    if rtype == "central":
+    backend = _normalize_search_backend(repository_type)
+    if backend == "central" or (backend == "auto" and not _closed_search_mode(ctx)):
         if ctx.offline:
-            return _unavailable(
-                "search backend not available: Maven Central Solr unreachable in offline mode"
-            )
-        results, capability = _search_maven_central_with_capability(query, limit)
-        return _with_capability(
-            {"results": results, "searchBackend": "central"}, capability
-        )
+            return unavailable("Maven Central Solr unreachable in offline mode")
+        filters = _search_filters(query)
+        if "g" in filters and "a" in filters:
+            query = 'g:"%s" AND a:"%s"' % (_solr_escape(filters["g"]), _solr_escape(filters["a"]))
+        return _central_search(query, limit)
 
-    # Explicit nexus / artifactory require a manager base URL.
-    if rtype in ("nexus", "artifactory"):
-        if not base:
-            return _unavailable(
-                "search backend not available: set MAVEN_MCP_REPOSITORY_BASE "
-                f"(or a settings.xml mirror) for repositoryType={rtype}"
-            )
-        hdrs = _search_auth_headers(base)
-        if rtype == "nexus":
-            return {
-                "results": search_nexus(base, query, limit, hdrs),
-                "searchBackend": "nexus",
-            }
-        return {
-            "results": search_artifactory(base, query, limit, hdrs),
-            "searchBackend": "artifactory",
-        }
-
-    # auto: public mode → Solr; closed mode → detect manager.
-    if not closed:
-        results, capability = _search_maven_central_with_capability(query, limit)
-        return _with_capability(
-            {"results": results, "searchBackend": "central"}, capability
-        )
-
+    base = _search_manager_base(ctx)
     if not base:
-        return _unavailable(
-            "search backend not available: offline/closed mode without "
-            "MAVEN_MCP_REPOSITORY_BASE or a settings.xml mirror"
-        )
-
-    hdrs = _search_auth_headers(base)
-    kind = detect_repository_manager(base, preferred=None, probe=True, headers=hdrs)
-    if kind == "nexus":
-        return {
-            "results": search_nexus(base, query, limit, hdrs),
-            "searchBackend": "nexus",
-        }
-    if kind == "artifactory":
-        return {
-            "results": search_artifactory(base, query, limit, hdrs),
-            "searchBackend": "artifactory",
-        }
-    return _unavailable(
-        "search backend not available: could not detect Nexus or Artifactory "
-        "from the repository base (set repositoryType=nexus|artifactory)"
+        return unavailable("set MAVEN_MCP_REPOSITORY_BASE or configure a settings.xml mirror")
+    headers = _search_auth_headers(base)
+    if backend == "auto":
+        backend = detect_repository_manager(base, preferred=None, probe=True, headers=headers) or ""
+    if backend == "nexus":
+        return search_nexus(base, query, limit, headers)
+    if backend == "artifactory":
+        return search_artifactory(base, query, limit, headers)
+    return unavailable(
+        "could not detect Nexus or Artifactory from the repository base "
+        "(set repositoryType=nexus|artifactory)"
     )
 
 
@@ -18687,12 +18643,12 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "search_artifacts",
-        "description": "Search Maven artifacts by keyword. Uses Maven Central Solr by default; in closed/offline mode (or with repositoryType) routes to Nexus 3 REST or Artifactory AQL/GAVC against MAVEN_MCP_REPOSITORY_BASE / mirrors.",
+        "description": "Discover Maven coordinates in index order on Central, Nexus or Artifactory. indexLatest is an index hint. Read repository metadata before choosing a version. Check truncated and capabilityUnavailable before reporting a miss.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
             "properties": {
-                "query": {"type": "string", "description": "Search query (keyword, or groupId:artifactId for coordinate search)"},
+                "query": {"type": "string", "description": "Keyword, field such as g:io.ktor, or groupId:artifactId[:version]. A coordinate lookup ignores the version."},
                 "limit": {"type": "integer", "default": 10, "minimum": 1, "maximum": 100, "description": "Maximum number of results. Default 10. Accepts 1 to 100."},
                 "repositoryType": {
                     "type": "string",
@@ -18713,15 +18669,18 @@ TOOLS: List[Dict[str, Any]] = [
                         "properties": {
                             "groupId": {"type": "string"},
                             "artifactId": {"type": "string"},
-                            "latestVersion": {"type": "string"},
+                            "indexLatest": {"type": "string"},
                             "versionCount": {"type": "integer"},
                         },
-                        "required": ["groupId", "artifactId", "versionCount"],
+                        "required": ["groupId", "artifactId"],
                     },
                 },
+                "truncated": {"type": "boolean"},
+                "capabilityUnavailable": {"type": "string", "enum": ["rate_limited", "blocked", "unreachable"]},
+                "searchBackendUnavailable": {"type": "string"},
                 "searchBackend": {"type": "string", "enum": ["central", "nexus", "artifactory"]},
             },
-            "required": ["results"],
+            "required": ["results", "truncated"],
         },
         "annotations": {"readOnlyHint": True, "openWorldHint": True},
     },
