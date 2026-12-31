@@ -5808,8 +5808,9 @@ def get_vulnerability_paths(
         if vulns:
             vulns_by_key[key] = vulns
 
-    if osv_capability and not result.get("capabilityUnavailable"):
-        result["capabilityUnavailable"] = osv_capability
+    if osv_capability:
+        result["partial"] = True
+        result.setdefault("capabilityUnavailable", osv_capability)
 
     if notes:
         result["notes"] = notes
@@ -6528,9 +6529,11 @@ def _classify_vuln_delta(
     input_truncated = False
 
     def missing(group_id: str, artifact_id: str, versions: List[str]) -> List[str]:
+        # An incomplete query must never count as absence in a delta.
         return [
             version for version in versions
             if (group_id, artifact_id, version) not in queried
+            or queried[(group_id, artifact_id, version)].get("capabilityUnavailable")
         ]
 
     def classify_pair(
@@ -6547,7 +6550,7 @@ def _classify_vuln_delta(
         delta: List[Dict[str, Any]] = []
         before_missing = missing(group_id, artifact_id, before_versions)
         after_missing = missing(group_id, artifact_id, after_versions)
-        if after_missing and after_versions:
+        if any((group_id, artifact_id, version) not in queried for version in after_missing):
             input_truncated = True
         path_fields = None if target else _diff_path_fields(diff, group_id, artifact_id)
         versions = by_ga.get((group_id, artifact_id), {})
@@ -6656,7 +6659,7 @@ def _classify_vuln_delta(
                 )
                 for version, raw in raw_vulns
             ]
-            if raw_vulns:
+            if raw_vulns and not target.get("capabilityUnavailable"):
                 safe = _compute_safe_upgrade([raw for _version, raw in raw_vulns])
                 if safe is not None:
                     target["safeUpgrade"] = safe
@@ -6668,7 +6671,10 @@ def _classify_vuln_delta(
             delta = classify_pair(
                 group_id, artifact_id, [from_version], after_versions, target=True,
             )
-            if (group_id, artifact_id, from_version) in queried and to_record is not None:
+            if (
+                to_record is not None
+                and not missing(group_id, artifact_id, [from_version, *after_versions])
+            ):
                 target["vulnerabilityDelta"] = delta
         targets.append(target)
 
@@ -11589,107 +11595,97 @@ def _compute_safe_upgrade(vulnerabilities: List[Dict]) -> Optional[Dict[str, Any
 
 
 def query_osv_batch(deps: List[Dict], deadline: Optional[float] = None) -> List[Dict]:
-    """deps: list of {groupId, artifactId, version}. Returns list of {groupId, artifactId, version, vulnerabilities}.
+    """Return one row per GAV in input order, including failed rows.
 
-    Chunks into ≤OSV_QUERYBATCH_MAX queries per POST (OSV.dev documented limit)
-    and concatenates per-chunk results in input order. A failed chunk degrades
-    only that slice to empty vulnerabilities — siblings still resolve.
-
-    /v1/querybatch returns only ``{id, modified}`` per vuln; severity, summary,
-    references, and fixed-version ranges require a follow-up GET /v1/vulns/{id}
-    (#338). Unique IDs are hydrated once per call (deduped, first-seen order),
-    capped at MAX_OSV_VULN_HYDRATIONS; failed/capped IDs keep the bare entry
-    (id + malicious still work; severity may be absent).
-
-    When OSV is offline/unreachable (#296), every entry still returns with an
-    empty ``vulnerabilities`` list PLUS ``capabilityUnavailable`` so an empty
-    result is never mistaken for "verified clean". An HTTP non-200 querybatch
-    chunk sets the same ``unreachable`` flag on that chunk's entries only. A
-    200 with an empty vuln list is not flagged.
+    Validate whole chunks before matching IDs to packages. A failed chunk does
+    not invalidate its siblings. Fetch details once per unique ID across chunks.
     """
     if not deps:
         return []
     cap = _external_capability("osv")
     if cap:
-        return [
-            {
-                **d,
-                "vulnerabilities": [],
-                "capabilityUnavailable": cap,
-            }
-            for d in deps
-        ]
-    # Phase 1: querybatch chunks → (dep, bare vulns_raw, chunk unreachable).
-    bare_pairs: List[Tuple[Dict, List[Dict], bool]] = []
+        return [{**d, "vulnerabilities": [], "capabilityUnavailable": cap} for d in deps]
+
+    bare_pairs: List[Tuple[Dict, List[Dict]]] = []
     for start in range(0, len(deps), OSV_QUERYBATCH_MAX):
         chunk = deps[start:start + OSV_QUERYBATCH_MAX]
-        pairs, unreachable = _query_osv_batch_chunk_bare(chunk)
-        for dep, vulns_raw in pairs:
-            bare_pairs.append((dep, vulns_raw, unreachable))
-    # Phase 2: hydrate unique IDs across the whole batch (one GET per id).
-    ids_ordered: List[str] = []
-    for _, vulns_raw, _unreachable in bare_pairs:
-        for v in vulns_raw:
-            vid = v.get("id") or ""
-            if vid:
-                ids_ordered.append(vid)
-    # #41: querybatch already ran; do not start the per-id GET fan-out once
-    # the shared tool deadline has passed. Bare ids stay on the entries.
-    if deadline is not None and _now() >= deadline:
-        hydrated = {}
-    else:
-        hydrated = _hydrate_osv_vulns(ids_ordered, deadline)
-    # Phase 3: merge hydrated records and extract public fields.
+        pairs, failure = _query_osv_batch_chunk_bare(chunk)
+        if failure:
+            bare_pairs.extend(({**dep, "capabilityUnavailable": failure}, []) for dep in chunk)
+        else:
+            bare_pairs.extend(pairs)
+
+    ids = [v["id"] for _, vulns in bare_pairs for v in vulns]
+    hydrated = _hydrate_osv_vulns(ids, deadline)
     out: List[Dict] = []
-    for dep, vulns_raw, unreachable in bare_pairs:
+    for dep, vulns_raw in bare_pairs:
         vulns = []
         for v in vulns_raw:
-            vid = v.get("id") or ""
-            full = hydrated.get(vid, v)
+            vid = v["id"]
+            full = hydrated.get(vid, {"id": vid})
+            if full.get("id") != vid:
+                full = {"id": vid}
             if full.get("withdrawn") is not None:
                 continue
-            # Prefer hydrated id when present; bare querybatch always has id.
-            if not full.get("id") and vid:
-                full = {**full, "id": vid}
-            vulns.append(_vuln_info_from_osv(
-                full, dep["groupId"], dep["artifactId"], dep["version"],
-            ))
-        entry = {**dep, "vulnerabilities": vulns}
-        if unreachable and not vulns:
-            entry["capabilityUnavailable"] = "unreachable"
-        out.append(entry)
+            info = _vuln_info_from_osv(full, dep["groupId"], dep["artifactId"], dep["version"])
+            vulns.append(info)
+        out.append({**dep, "vulnerabilities": vulns})
     return out
+
+
+def _valid_osv_result(result: Any) -> bool:
+    # OSV omits the repeated field for an empty result. An error object or
+    # null is not an empty result. A further page means incomplete coverage.
+    if not isinstance(result, dict):
+        return False
+    if not result:
+        return True
+    if "vulns" not in result and "next_page_token" not in result:
+        return False
+    if "error" in result or not isinstance(result.get("next_page_token", ""), str):
+        return False
+    vulns = result.get("vulns", [])
+    return isinstance(vulns, list) and all(
+        isinstance(v, dict) and isinstance(v.get("id"), str)
+        and v["id"].strip() and v["id"].isprintable()
+        and isinstance(v.get("modified", ""), str)
+        for v in vulns
+    )
 
 
 def _query_osv_batch_chunk_bare(
     deps: List[Dict],
-) -> Tuple[List[Tuple[Dict, List[Dict]]], bool]:
-    """POST one ≤OSV_QUERYBATCH_MAX querybatch; return ((dep, vulns_raw)…, unreachable).
-
-    On non-200 / error every dep gets an empty vulns_raw list. Does not hydrate
-    or filter withdrawn — that happens after /v1/vulns/{id} merge.
-    ``unreachable`` is True on transport failure and on HTTP non-200. A 200
-    whose vuln list is empty leaves it False.
-    """
+) -> Tuple[List[Tuple[Dict, List[Dict]]], Optional[str]]:
+    """POST one querybatch. An ambiguous response cannot be matched by position."""
     queries = [
         {"package": {"name": f"{d['groupId']}:{d['artifactId']}", "ecosystem": "Maven"}, "version": d["version"]}
         for d in deps
     ]
     try:
         status, body = http_post_json(
-            _osv_querybatch_url(), {"queries": queries}, timeout=HTTP_TIMEOUT_EXTERNAL
+            _osv_querybatch_url(), {"queries": queries}, timeout=HTTP_TIMEOUT_EXTERNAL,
         )
-        if status != 200:
-            return [(d, []) for d in deps], True
-        data = json.loads(body)
-        results = data.get("results", [])
-        out: List[Tuple[Dict, List[Dict]]] = []
-        for i, dep in enumerate(deps):
-            vulns_raw = (results[i].get("vulns") or []) if i < len(results) else []
-            out.append((dep, list(vulns_raw)))
-        return out, False
     except Exception:
-        return [(d, []) for d in deps], True
+        return [], "unreachable"
+    if status != 200:
+        return [], "unreachable"
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError):
+        return [], "invalid_response"
+    results = data.get("results") if isinstance(data, dict) and "error" not in data else None
+    if (
+        not isinstance(results, list)
+        or len(results) != len(deps)
+        or not all(_valid_osv_result(result) for result in results)
+    ):
+        return [], "invalid_response"
+    out: List[Tuple[Dict, List[Dict]]] = []
+    for dep, result in zip(deps, results):
+        if result.get("next_page_token"):
+            dep = {**dep, "capabilityUnavailable": "truncated"}
+        out.append((dep, result.get("vulns", [])))
+    return out, None
 
 
 # ---------------------------------------------------------------------------
@@ -16402,9 +16398,10 @@ def handle_get_dependency_vulnerabilities(args: Dict) -> Any:
             entry["resolvedImplementation"] = resolutions[i]
         entry["vulnerabilities"] = _without_line_match(entry.get("vulnerabilities") or [])
         entry["vulnerabilityCount"] = len(entry["vulnerabilities"])
-        safe_upgrade = _compute_safe_upgrade(entry["vulnerabilities"])
-        if safe_upgrade is not None:
-            entry["safeUpgrade"] = safe_upgrade
+        if not entry.get("capabilityUnavailable"):
+            safe_upgrade = _compute_safe_upgrade(entry["vulnerabilities"])
+            if safe_upgrade is not None:
+                entry["safeUpgrade"] = safe_upgrade
         if entry.get("capabilityUnavailable") and capability is None:
             capability = entry["capabilityUnavailable"]
         results.append(entry)
@@ -18080,7 +18077,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "get_vulnerability_paths",
-        "description": "Show the dependency path from a project root Maven GAV to each vulnerable transitive node. Builds the POM transitive graph, checks every unique node for known CVE/GHSA advisories via OSV.dev, and returns the shortest root-to-node path for each vulnerable dependency found — so a CVE deep in the tree can be traced back to which direct dependency pulls it in. An empty vulnerabilityPaths list means no known vulnerability was found in the graph; it is not a safety guarantee (same OSV coverage caveat as get_dependency_vulnerabilities). Partial results are flagged when a POM is missing, OSV is unreachable, the graph is truncated by the node cap, or the unique-dependency count is truncated before querying OSV.",
+        "description": "Show the dependency path from a project root Maven GAV to each vulnerable transitive node. Builds the POM transitive graph, checks every unique node for known CVE/GHSA advisories via OSV.dev, and returns the shortest root-to-node path for each vulnerable dependency found — so a CVE deep in the tree can be traced back to which direct dependency pulls it in. Only a complete graph and OSV response can establish that no known vulnerability was found. An empty list provides no safety guarantee (same OSV coverage caveat as get_dependency_vulnerabilities). Partial results are flagged when a POM is missing, OSV is unreachable, the graph is truncated by the node cap, or the unique-dependency count is truncated before querying OSV.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -18247,7 +18244,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "get_dependency_vulnerabilities",
-        "description": "Check dependencies for known vulnerabilities using the OSV.dev database. Each dependency requires a pinned version — OSV lookups are version-specific and version-less coordinates are not queried. An empty vulnerabilities list means no known CVE/GHSA advisory was found for that coordinate+version in OSV.dev; it is NOT a safety guarantee (OSV coverage is incomplete and reporting lags real-world disclosure). When ≥1 vulnerability is found, a per-dependency safeUpgrade candidate is synthesized from the already-fetched fixed-version data (the highest fixed version across all known CVEs) — ADVISORY ONLY, a candidate to verify, never a guaranteed-safe pin; fixesAllKnown is false when at least one CVE has no known fix.",
+        "description": "Check dependencies for known vulnerabilities using the OSV.dev database. Each dependency requires a pinned version — OSV lookups are version-specific and version-less coordinates are not queried. An empty vulnerabilities list only indicates no known advisory if that row has no capabilityUnavailable. Invalid or incomplete OSV batches leave the affected coordinates unverified. OSV coverage is incomplete and reporting can lag disclosure. When ≥1 vulnerability is found, a per-dependency safeUpgrade candidate is synthesized from the already-fetched fixed-version data (the highest fixed version across all known CVEs) — ADVISORY ONLY, a candidate to verify, never a guaranteed-safe pin; fixesAllKnown is false when at least one CVE has no known fix.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
