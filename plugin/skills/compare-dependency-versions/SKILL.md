@@ -29,6 +29,8 @@ Return the pin and the candidate versions newer than it. The server does not cho
 
 Surface `repositoryErrors` and `warnings`. When one repository failed, limit the comparison to those that answered. Report conflicting `published` tags by `repository`. Use the union of listings already represented in `candidates` for the naming rule. Never turn a `latest` or `release` tag into a recommendation.
 
+Show each candidate’s `source.repository` and any `source.alsoFoundIn`. Report `connectsThrough` separately if it differs. When `connectable: false`, keep the version visible and ask before any build edit. Never add a repository.
+
 Name one version only when `currentLine` is `release` and the candidates contain exactly one newer bare stable of that same major.minor and no other bare stable. Otherwise leave the list for the model to read. When `relocatedTo` is present, call `get_latest_version` for the new coordinate. `use` is that coordinate. Candidates on this row stay the old coordinate's versions.
 
 ## Constraints and non-goals

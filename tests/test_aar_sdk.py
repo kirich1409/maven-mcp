@@ -266,11 +266,12 @@ class AarSdkRequirementsTest(unittest.TestCase):
             self.assertNotIn("requiresCompileSdk", out)
             self.assertNotIn("requiresMinSdk", out)
             aar_reqs = self._aar_requests(requests)
-            self.assertEqual(len(aar_reqs), 1)
-            self.assertEqual(
-                aar_reqs[0].get_header("Range"),
-                f"bytes=-{server._AAR_EOCD_TAIL_BYTES}",
-            )
+            # The declared Central response is unusable, so AndroidX is
+            # also checked on Google Maven. Both requests must be bounded.
+            self.assertEqual(len(aar_reqs), 2)
+            for req, base in zip(aar_reqs, [server.MAVEN_CENTRAL_URL, server.GOOGLE_MAVEN_URL]):
+                self.assertTrue(req.full_url.startswith(base))
+                self.assertEqual(req.get_header("Range"), f"bytes=-{server._AAR_EOCD_TAIL_BYTES}")
 
     def test_gzip_content_encoding_is_not_inflated(self):
         unread = _UnreadResponse(200, {

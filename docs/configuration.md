@@ -36,19 +36,29 @@ OSV vulnerability queries, GitHub API calls, and any response that used a privat
 
 ## Which repositories are queried
 
-Version lookups use the repositories declared in the project. Maven Central, Google Maven, and the Gradle Plugin Portal are used when that scope (dependencies or plugins) declares none.
+Version lookups read the project's matching HTTP(S) repositories in declaration order, then one trusted public repository. A Gradle plugin marker uses the plugin scope. All other coordinates use the dependency scope.
 
-`MAVEN_MCP_PUBLIC_FALLBACK` (default off) also queries those public repositories when the project already declares its own. Turn it on when versions come from a repository the build file does not name. Fallback off stays declared-repo-only.
+| Coordinate | Trusted public repository |
+| --- | --- |
+| Artifact ID ending in `.gradle.plugin`, including Android plugin markers | Gradle Plugin Portal |
+| Android or Google Maven group (`androidx`, `com.android`, `com.google.android`, `com.google.firebase`, `com.google.gms`, `com.google.mlkit`, `com.google.ar` and their subgroups) | Google Maven |
+| Other coordinates, including `com.google.guava` | Maven Central |
 
-`resolvedFrom` is per-version: it names the first repository, in query order, that lists the version the result describes — not the first repository that answered HTTP 200. A version listed by both a declared repository and a public fallback stays on the declared repository (`viaPublicFallback` false). A version listed only by a public fallback has that fallback URL and `viaPublicFallback` true, even when a declared repository answered HTTP 200 with older versions or an empty version list. A declared 404 is absence: the selected version still comes from the fallback, `viaPublicFallback` is true, and the 404 is not a `repositoryErrors` entry. A project with no declared repositories uses the same public-fallback flag, so that sentence applies there too.
+**Private coordinates can reach a public host even when an internal repository responds.** In 2.0 the old `MAVEN_MCP_PUBLIC_FALLBACK` setting has no effect, including when set to `0`. Use [offline mode](#closed-network) to suppress direct contact with the public hosts. Automatic public queries never inherit a declaration's credentials. A configured internal mirror can use its own credentials.
 
-`repositoryErrors` lists failures a later success used to drop: `{url, message}` and `status` when there is an HTTP status. It includes 401, 403, 5xx, other non-404 HTTP failures, and transport errors. URLs and messages are redacted the same way as `resolvedFrom`; exception text is never interpolated. If every repository fails, the lookup still raises and does not return `repositoryErrors`.
+Duplicate URLs count once, including a declared public repository that is also the trusted one. The first matching declaration takes precedence. Gradle group filters apply to declarations. A filtered-out declaration grants no build access even if a separate public query reaches that URL. `mavenLocal()` contributes no HTTP requests. A URL still containing `${...}` is used as written.
 
-`warnings` is one plain-language string when the selected version was found only on a public fallback, or a declared repository returned 401, 403, or 5xx. Both facts are one sentence when both are true, for example `1.5.0 found only on Maven Central (public fallback); declared repo https://nexus.example.com/m2 returned 401`. Public-repository failures stay in `repositoryErrors` and do not by themselves add the status clause. Transport errors and 429 do not add it. Empty `warnings` and `repositoryErrors` are omitted.
+### Reading a version's source
+
+`source.repository` is the first repository that lists this exact version. `source.alsoFoundIn` lists all later matches in query order. Each candidate and each available line has its own source. A single selected version also carries the per-version `resolvedFrom` record. Its `viaPublicFallback` flag is true for the automatic inquiry, including when the project declares no repositories.
+
+`connectsThrough` is the declared route for a build. It prefers a declaration listing this exact version. If only the public host lists it, an earlier declared repository that serves the coordinate may still route the request, for example a proxy with stale metadata. This is a route inferred from metadata. The server does not download the jar or guarantee that the build will resolve that version.
+
+A declared 404 or authentication failure cannot hide a version listed by a public host. If no eligible declaration returned metadata, the version stays visible with `connectable: false` and no `connectsThrough`. This also applies when no project declarations were discovered. Supply the correct `projectPath` and ask the user before editing the build. Never add a repository declaration to make an answer fit.
+
+`repositoryErrors` identifies incomplete checks by redacted URL and message, plus HTTP status when available. It includes authentication, throttling, server, transport and malformed-document failures. A 404 is a definitive miss for that repository. `warnings` flags a selected version found only by the automatic query and any declared 401, 403 or 5xx. Empty diagnostics are omitted.
 
 `published` shows each repository's own `latest` and `release` tags, including snapshots and older releases. A missing tag stays absent. A newer version in another repository can therefore appear in `candidates` even when this repository's tags have not changed. See the [tool contract](tool-contract.md#repository-tags-and-partial-results) for an example.
-
-`mavenLocal()` is recognized and is not queried over HTTP. A repository URL that still contains `${...}` is used as written.
 
 ## Closed network
 
@@ -60,7 +70,7 @@ Maven mirrors are read from `MAVEN_MCP_SETTINGS` when set, otherwise `~/.m2/sett
 
 When no `settings.xml` mirror matches, and `~/.gradle/init.gradle`, `init.gradle.kts`, or one script under `init.d/` names exactly one non-public Maven URL next to a well-known shorthand, that URL is treated as a mirror of everything. A script that names more than one URL is ignored.
 
-Order: repositories declared in the build, then the public fallback when it applies, then `MAVEN_MCP_REPOSITORY_BASE`, then mirrors, then the offline drop of anything still pointing at a public host.
+After choosing declarations and the trusted repository, the server applies `MAVEN_MCP_REPOSITORY_BASE`, then mirrors, then the offline block on public hosts. It checks each resulting URL once. Remote parent POM discovery follows the same network policy. Closed mode also disables optional public search suggestions in `verify_coordinates`.
 
 Tools that call OSV, GitHub, deps.dev (OpenSSF Scorecard), developer.android.com, or endoflife.date return `capabilityUnavailable: "offline"` immediately in offline mode, so an empty CVE, health, changelog, Scorecard, or end-of-life result is an unavailable check. A transport failure against those hosts returns `capabilityUnavailable: "unreachable"` after a short timeout. A POM graph with nothing in the Gradle or Maven cache and no usable repository is `partial` with an explicit reason, including `capabilityUnavailable: "offline"` when public hosts are dropped and no mirror or `MAVEN_MCP_REPOSITORY_BASE` remains. Point these variables at an internal mirror to keep the enrichment feature:
 

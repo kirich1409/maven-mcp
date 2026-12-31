@@ -84,31 +84,26 @@ class TestReposFor(unittest.TestCase):
               "scope": "dependency", "is_public_fallback": True}],
         )
 
-    def test_androidx_routes_google_first_then_central(self):
-        # AndroidX prefix routing (server.py:30): Google Maven is tried first,
-        # Maven Central second -> most-specific-first.
+    def test_androidx_routes_google_only(self):
         repos = server._repos_for("androidx.core", "core-ktx", empty_ctx())
         self.assertEqual(
             [(r["name"], r["url"]) for r in repos],
             [
                 ("Google Maven", server.GOOGLE_MAVEN_URL),
-                ("Maven Central", server.MAVEN_CENTRAL_URL),
             ],
         )
         self.assertTrue(all(r["is_public_fallback"] for r in repos))
         self.assertTrue(all(r["scope"] == "dependency" for r in repos))
 
     def test_google_firebase_group_routes_to_google(self):
-        # Another entry of the GOOGLE_MAVEN_GROUPS prefix constant (server.py:30);
-        # the prefix carries a trailing dot, so the group must be a sub-group.
         repos = server._repos_for(
             "com.google.firebase.crashlytics", "firebase-crashlytics", empty_ctx()
         )
         self.assertEqual(repos[0]["name"], "Google Maven")
         self.assertEqual(repos[0]["url"], server.GOOGLE_MAVEN_URL)
-        self.assertEqual(repos[-1]["name"], "Maven Central")
+        self.assertEqual(len(repos), 1)
 
-    def test_gradle_plugin_marker_routes_to_plugin_portal_first(self):
+    def test_gradle_plugin_marker_routes_to_plugin_portal_only(self):
         repos = server._repos_for(
             "org.jetbrains.kotlin.jvm", "org.jetbrains.kotlin.jvm.gradle.plugin",
             empty_ctx(),
@@ -117,18 +112,16 @@ class TestReposFor(unittest.TestCase):
             [(r["name"], r["url"]) for r in repos],
             [
                 ("Gradle Plugin Portal", server.GRADLE_PLUGIN_PORTAL_URL),
-                ("Maven Central", server.MAVEN_CENTRAL_URL),
             ],
         )
         # A .gradle.plugin marker resolves in the plugin scope.
         self.assertTrue(all(r["scope"] == "plugin" for r in repos))
 
-    def test_most_specific_first_ordering_plugin_then_google_then_central(self):
-        # Plugin marker AND a Google group: portal, then Google, then Central.
+    def test_marker_takes_priority_over_google_group(self):
         repos = server._repos_for("androidx.tooling", "x.gradle.plugin", empty_ctx())
         self.assertEqual(
             [r["name"] for r in repos],
-            ["Gradle Plugin Portal", "Google Maven", "Maven Central"],
+            ["Gradle Plugin Portal"],
         )
 
     def test_metadata_url_construction(self):
@@ -190,8 +183,15 @@ class TestParseMetadataXml(unittest.TestCase):
 # fetch_metadata (server.py)
 # fetch_metadata now MERGES version sets across every repo answering 200 (#311);
 # the single-repo path is unchanged. The empty_ctx() routes via the public
-# fallback, so io.ktor -> Maven Central only and androidx.* -> Google + Central.
+# inquiry, so io.ktor -> Central and androidx.* -> Google. Declare both for merge tests.
 # ---------------------------------------------------------------------------
+def _android_context():
+    return server.ResolutionContext(".", {"dependency": [
+        {"name": "Google Maven", "url": server.GOOGLE_MAVEN_URL},
+        {"name": "Maven Central", "url": server.MAVEN_CENTRAL_URL},
+    ]})
+
+
 class TestFetchMetadata(unittest.TestCase):
     def test_returns_single_repo_metadata_unchanged(self):
         # Single-repo result is identical to the legacy first-hit path: io.ktor
@@ -205,7 +205,7 @@ class TestFetchMetadata(unittest.TestCase):
 
     def test_merges_versions_across_repos(self):
         # #311 fix: fetch_metadata MERGES version sets across repos rather than
-        # stopping at the first hit. androidx.* routes Google Maven (#1) then
+        # stopping at the first hit. This project declares Google Maven (#1) then
         # Maven Central (#2). Google returns [1.0.0, 2.0.0]; Central returns
         # [3.0.0]. Both are queried and the union (sorted) is returned.
         responses = [
@@ -215,7 +215,7 @@ class TestFetchMetadata(unittest.TestCase):
         with unittest.mock.patch(
             "urllib.request.urlopen", side_effect=mock_urlopen(responses)
         ) as m:
-            result = server.fetch_metadata("androidx.core", "core-ktx", empty_ctx())
+            result = server.fetch_metadata("androidx.core", "core-ktx", _android_context())
         self.assertEqual(result["versions"], ["1.0.0", "2.0.0", "3.0.0"])  # merged
         self.assertIn("3.0.0", result["versions"])  # Central's version IS merged
         self.assertEqual(m.call_count, 2)  # both repos queried
@@ -232,7 +232,7 @@ class TestFetchMetadata(unittest.TestCase):
         with unittest.mock.patch(
             "urllib.request.urlopen", side_effect=mock_urlopen(responses)
         ) as m:
-            result = server.fetch_metadata("androidx.core", "core-ktx", empty_ctx())
+            result = server.fetch_metadata("androidx.core", "core-ktx", _android_context())
         self.assertEqual(result["versions"], ["9.9.9"])
         self.assertEqual(m.call_count, 2)
 
@@ -240,13 +240,13 @@ class TestFetchMetadata(unittest.TestCase):
         # http_get does NOT catch URLError (only HTTPError) -> it propagates and
         # fetch_metadata's broad `except Exception` swallows it, then continues.
         responses = [
-            urllib.error.URLError("dns down"),
+            *(urllib.error.URLError("dns down") for _ in range(server.HTTP_MAX_ATTEMPTS)),
             (200, _metadata_xml(["4.5.6"])),
         ]
         with unittest.mock.patch(
             "urllib.request.urlopen", side_effect=mock_urlopen(responses)
         ):
-            result = server.fetch_metadata("androidx.core", "core-ktx", empty_ctx())
+            result = server.fetch_metadata("androidx.core", "core-ktx", _android_context())
         self.assertEqual(result["versions"], ["4.5.6"])
 
     def test_raises_when_all_repos_fail(self):
@@ -282,8 +282,7 @@ class TestCheckVersionInRepos(unittest.TestCase):
         self.assertIsNone(result.error)
 
     def test_checks_google_then_central_when_only_central_has_version(self):
-        # Unlike fetch_metadata, this iterates ALL repos until the version is
-        # found: Google Maven (200, lacks version) -> Maven Central (200, has it).
+        # Only the second declaration lists the version.
         responses = [
             (200, _metadata_xml(["1.0.0"])),          # Google Maven, no 2.0.0
             (200, _metadata_xml(["1.0.0", "2.0.0"])),  # Maven Central, has 2.0.0
@@ -291,7 +290,7 @@ class TestCheckVersionInRepos(unittest.TestCase):
         with unittest.mock.patch(
             "urllib.request.urlopen", side_effect=mock_urlopen(responses)
         ) as m:
-            result = server.check_version_in_repos("androidx.core", "core-ktx", "2.0.0", empty_ctx())
+            result = server.check_version_in_repos("androidx.core", "core-ktx", "2.0.0", _android_context())
         self.assertEqual(result.entry["name"], "Maven Central")
         self.assertIsNone(result.error)
         self.assertEqual(m.call_count, 2)

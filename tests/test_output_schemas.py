@@ -224,6 +224,7 @@ _FIXTURES = {
         "stability": "stable",
         "allVersionsCount": 42,
         "line": "release",
+        "status": "exists",
         "availableLines": [{"line": "release", "version": "4.12.0"}],
         "resolvedFrom": {"url": "https://repo1.maven.org/maven2/", "scope": "dependency", "viaPublicFallback": False},
     },
@@ -232,6 +233,7 @@ _FIXTURES = {
         "artifactId": "okhttp",
         "version": "4.12.0",
         "exists": True,
+        "existenceStatus": "exists",
         "stability": "STABLE",
         "repository": "central",
         "resolvedFrom": {"url": "https://repo1.maven.org/maven2/", "scope": "dependency", "viaPublicFallback": False},
@@ -580,21 +582,19 @@ class StructuredContentRoundTripTest(unittest.TestCase):
                 validate_against_schema(result["structuredContent"], tool["outputSchema"])
 
     def test_check_version_exists_false_branch_validates_too(self):
-        # A definitive miss carries exists and omits existenceStatus/error.
-        # required is only the fields present on every branch, so this fixture
-        # is not forced to carry unknown.
-        fixture = {"groupId": "com.example", "artifactId": "nope", "version": "9.9.9", "exists": False}
+        # Every branch identifies the status. Unknown omits the boolean.
+        fixture = {
+            "groupId": "com.example", "artifactId": "nope", "version": "9.9.9",
+            "exists": False, "existenceStatus": "absent",
+        }
         tool = next(t for t in server.TOOLS if t["name"] == "check_version_exists")
         schema = tool["outputSchema"]
         self.assertNotIn("exists", schema["required"])
-        self.assertNotIn("existenceStatus", schema["required"])
+        self.assertIn("existenceStatus", schema["required"])
         self.assertNotIn("error", schema["required"])
         validate_against_schema(fixture, schema)
 
     def test_check_version_exists_unknown_branch_validates_without_exists(self):
-        # Not run through _assert_schema_properties_subset: that helper demands
-        # every schema property on one object, and existenceStatus is only on
-        # the unknown branch.
         fixture = {
             "groupId": "com.example",
             "artifactId": "lib",
@@ -604,7 +604,7 @@ class StructuredContentRoundTripTest(unittest.TestCase):
         }
         tool = next(t for t in server.TOOLS if t["name"] == "check_version_exists")
         schema = tool["outputSchema"]
-        self.assertEqual(schema["properties"]["existenceStatus"]["enum"], ["unknown"])
+        self.assertEqual(schema["properties"]["existenceStatus"]["enum"], ["exists", "absent", "unknown"])
         self.assertNotIn("additionalProperties", schema)
         validate_against_schema(fixture, schema)
         self.assertIn("existenceStatus unknown plus error", tool["description"])
@@ -672,7 +672,7 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
         files = {
             "settings.gradle.kts": (
                 "dependencyResolutionManagement { repositories { "
-                'maven { url = uri("%s") } } }' % nexus
+                'maven { url = uri("%s") }; mavenCentral() } }' % nexus
             ),
         }
         with temp_project(files) as root, unittest.mock.patch.dict(
@@ -741,14 +741,12 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
                 "latest": "4.12.0", "release": "4.12.0",
             }],
             "_versionSources": {
-                "4.12.0": {
-                    "resolvedFrom": {
-                        "url": "https://repo1.maven.org/maven2/",
-                        "scope": "dependency",
-                        "viaPublicFallback": True,
-                    },
+                "4.12.0": [{
+                    "url": server.MAVEN_CENTRAL_URL,
+                    "scope": "dependency",
+                    "is_public_fallback": False,
                     "name": "Maven Central",
-                },
+                }],
             },
             "_repositoryErrors": [{
                 "url": "https://nexus.example.com/m2",
@@ -800,7 +798,8 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
             "<profiles><profile><id>ci</id></profile></profiles>"
             "<groupId>com.example</groupId><artifactId>app</artifactId><version>1</version>"
             "<repositories><repository><id>nexus</id>"
-            "<url>https://nexus.example.com/m2</url></repository></repositories>"
+            "<url>https://nexus.example.com/m2</url></repository>"
+            f"<repository><id>central</id><url>{server.MAVEN_CENTRAL_URL}</url></repository></repositories>"
             "<dependencyManagement><dependencies><dependency>"
             "<groupId>com.example</groupId><artifactId>lib</artifactId>"
             "<version>1.2.3</version></dependency></dependencies></dependencyManagement>"

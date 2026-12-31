@@ -30,6 +30,8 @@ dependencies and not for comparing against a *current* version.
    with an `error` are shown separately with the error message — never silently dropped.
    An omitted `latestVersion` with no `error` means the responding repositories listed no eligible stable version. Show `repositoryErrors` and `warnings` when present. Keep the tags under `published` separate for each repository. Never replace a missing `latestVersion` with a tag.
 
+   Show each result’s `source.repository` and any `source.alsoFoundIn`. A declared `connectsThrough` route may have stale metadata. When `connectable: false`, keep the version visible and ask before any build edit. Never add a repository.
+
 ## Constraints and non-goals
 
 - Not for a single artifact — use `/latest-version`.

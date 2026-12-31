@@ -211,7 +211,7 @@ class AuditDeclaredRepoDeadlineTest(unittest.TestCase):
         return {
             "MAVEN_MCP_OSV_BASE": _base(osv),
             "MAVEN_MCP_PUBLIC_FALLBACK": "",
-            "MAVEN_MCP_OFFLINE": "",
+            "MAVEN_MCP_OFFLINE": "1",  # loopback hosts only, no automatic public inquiry
             "MAVEN_MCP_REPOSITORY_BASE": "",
         }
 

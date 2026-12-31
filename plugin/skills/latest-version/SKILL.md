@@ -30,13 +30,13 @@ The user provides `groupId:artifactId`, for example:
    - optional `line` when the user requests a variant such as `jre` or `android`
    - `includePrereleases: true` only if the user explicitly allows prereleases
 
-   By default report the newest bare stable. If `latestVersion` is absent, show `availableLines` and ask before switching lines. If empty, report no eligible match. Never label an unclassified variant stable. A request for prereleases includes stable releases too.
+   Check `status` first. For `unknown`, report the error and incomplete coverage. For `absent`, report that all queried repositories returned a miss. Neither has a line list. For `exists`, report the newest bare stable by default. When `latestVersion` is absent, show `availableLines` and ask before switching lines. An empty list means no eligible version among the responding repositories. Never label an unclassified variant stable. A request for prereleases includes stable releases too.
 
 3. Present the tool result:
    - `latestVersion` and `stability` when present
    - If the user asks about publication or repositories disagree, show each `published` row's `repository`, `latest` and `release` when present. Never substitute a tag for the requested line's `latestVersion`.
    - `allVersionsCount` when useful
-   - `resolvedFrom` (which repo listed the selected version; note `viaPublicFallback` if true)
+   - Show `source.repository` and any `source.alsoFoundIn` for the selected version. `connectsThrough` identifies a declared build route, which can have stale metadata. When `connectable: false`, keep the version visible and ask the user before editing the build. Never add a repository.
    - `repositoryErrors` and `warnings` when present. With failed repositories, qualify any match or missing line as limited to those that answered.
    - `relocatedTo` when present — call `get_latest_version` again for that coordinate with the same options. Do not propose adding the old coordinate.
 

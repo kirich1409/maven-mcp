@@ -392,10 +392,9 @@ class DependencyChangesAgpAndroidXTest(unittest.TestCase):
     """End-to-end _get_dependency_changes_impl for AGP/AndroidX (#308)."""
 
     def test_agp_release_notes(self):
-        # AGP routes Google Maven then Central — fetch_metadata queries both.
+        # AGP uses one trusted public host, Google Maven.
         meta = _metadata_xml(["8.5.0", "8.5.1", "8.5.2"])
         responses = [
-            (200, meta),
             (200, meta),
             (200, AGP_HTML.encode()),
         ]
@@ -419,10 +418,9 @@ class DependencyChangesAgpAndroidXTest(unittest.TestCase):
         self.assertIn("Fixed critical build issue", by_version["8.5.2"]["body"])
 
     def test_androidx_release_notes(self):
-        # androidx.* routes Google Maven then Central — fetch_metadata queries both.
+        # AndroidX uses one trusted public host, Google Maven.
         meta = _metadata_xml(["1.15.0", "1.16.0", "1.17.0"])
         responses = [
-            (200, meta),
             (200, meta),
             (200, ANDROIDX_HTML.encode()),
         ]

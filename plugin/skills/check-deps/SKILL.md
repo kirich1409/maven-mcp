@@ -88,7 +88,7 @@ with non-empty `vulnerabilities`. Use server fields (`id`, `severity`, `summary`
 `fixedVersion`, `malicious`) — do not re-derive severity from a raw querybatch response.
 Sort CRITICAL → HIGH → MEDIUM → LOW → unknown. Omit the section when empty.
 
-Surface `warnings` and `repositoryErrors` when present. A declared repo that returned 401, 403, or 5xx is named there. Compare and audit do not set `resolvedFrom`: the row has no single selected version. `get_latest_version` still sets `resolvedFrom`, and `viaPublicFallback` true means that bare stable was listed by a public fallback.
+Surface `warnings` and `repositoryErrors` when present. Compare and audit identify the exact listing on each candidate under `source.repository` and `source.alsoFoundIn`. Report `connectsThrough` separately when it differs. A declared proxy can have stale metadata. If `connectable: false`, keep the candidate visible, exclude it from automatic edits, and ask the user before any build edit. Never add a repository URL or public repository shorthand.
 Surface `deadRepositoryHints` from the scan/audit when present (e.g. `jcenter()`).
 
 ## Step 3 — Confirmation
