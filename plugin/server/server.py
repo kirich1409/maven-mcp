@@ -3568,7 +3568,8 @@ def parse_dependency_management(
         version = (
             _interpolate_pom_props(ver_m.strip(), props) if ver_m else None
         )
-        if version is not None and "${" in version:
+        unresolved = bool(version and "${" in version)
+        if unresolved:
             version = None
         scope_m = _extract_tag(dep_block, "scope")
         scope = scope_m.strip() if scope_m else "compile"
@@ -3582,6 +3583,8 @@ def parse_dependency_management(
             "type": dep_type,
             "isImportBom": scope == "import" and dep_type == "pom",
         })
+        if unresolved:
+            results[-1]["_unresolvedVersion"] = True
     return results
 
 
@@ -5106,70 +5109,93 @@ def _resolve_pom_graph_impl(
 
 
 
-def apply_bom_managed_versions(scan: Dict, ctx: "ResolutionContext") -> Dict:
-    """Apply BOM/platform managed versions onto scanned dependencies (#286).
+def _management_module(row: Dict) -> Optional[str]:
+    """The declaring module on a managed pin or a scanned dependency."""
+    if "module" in row:
+        return row["module"]
+    source = row.get("source")
+    if isinstance(source, dict) and "module" in source:
+        return source["module"]
+    return (row.get("usages") or [{}])[0].get("module")
 
-    Expands each ``isPlatform`` dependency via ``expand_bom`` in declaration
-    order (first-wins), then lets local Maven non-import ``dependencyManagement``
-    pins override imported managed versions. Versionless non-platform deps gain
-    ``effectiveVersion`` + ``managedBy``. Explicit versions win unless the
-    contributing platform was ``enforcedPlatform``.
+
+def apply_bom_managed_versions(
+    scan: Dict,
+    ctx: "ResolutionContext",
+    *,
+    _models: Optional["_MavenManagement"] = None,
+) -> Dict:
+    """Resolve management independently per consuming module.
+
+    Maven assembles inherited management before injecting imported BOMs.
+    Thus a direct parent pin also wins over a child's BOM import. Within
+    each kind the nearer POM wins, then declaration order breaks ties.
     """
-    managed_map: Dict[Tuple[str, str], Dict] = {}
+    dependencies = scan.get("dependencies") or []
+    used = {
+        (_management_module(dep), dep.get("groupId"), dep.get("artifactId"))
+        for dep in dependencies if not dep.get("isPlatform")
+    }
+    sources = list(scan.get("managedPins") or [])
+    sources.extend(dep for dep in dependencies if dep.get("isPlatform"))
+    sources.sort(key=lambda row: (bool(row.get("isPlatform")), row.get("parentDepth", 0)))
+    managed: Dict[Tuple[Optional[str], str, str], Dict] = {}
+    expanded: Dict[Tuple[str, str, str], List[Dict]] = {}
+    imports: Set[Tuple[Optional[str], str, str]] = set()
 
-    for dep in scan.get("dependencies") or []:
-        if not dep.get("isPlatform"):
+    for source in sources:
+        group, artifact, version = source.get("groupId"), source.get("artifactId"), source.get("version")
+        if not group or not artifact:
             continue
-        ver = dep.get("version")
-        gid, aid = dep.get("groupId"), dep.get("artifactId")
-        if not gid or not aid or not ver:
+        module = _management_module(source)
+        if not version:
+            if source.get("_unresolvedVersion") and not source.get("isPlatform"):
+                # Do not silently substitute an ancestor for an unreadable override.
+                managed.setdefault((module, group, artifact), {})
             continue
-        bom_ref = {"groupId": gid, "artifactId": aid, "version": ver}
-        kind = dep.get("platformKind") or "platform"
-        for item in expand_bom(gid, aid, ver, ctx):
-            ga = (item["groupId"], item["artifactId"])
-            if ga in managed_map:
+        if source.get("isPlatform"):
+            # A redeclared import replaces that BOM in the parent, including
+            # entries present only in the older BOM.
+            if (module, group, artifact) in imports:
                 continue
-            managed_map[ga] = {
-                "version": item["version"],
-                "managedBy": dict(bom_ref),
-                "platformKind": kind,
+            imports.add((module, group, artifact))
+            gav = (group, artifact, version)
+            if gav not in expanded:
+                if _models is not None:
+                    file = (source.get("managedBy") or {}).get("file")
+                    path = file or (f"{module}/pom.xml" if module else "pom.xml")
+                    expanded[gav] = _models.expand(gav, path, ctx)
+                else:
+                    expanded[gav] = expand_bom(*gav, ctx)
+            rows = expanded[gav]
+            owner = {"kind": "bom", "groupId": group, "artifactId": artifact, "version": version}
+        else:
+            rows = [source]
+            owner = source.get("managedBy") or {
+                "kind": "pom", "file": f"{module}/pom.xml" if module else "pom.xml",
+                "version": version,
             }
+        for item in rows:
+            key = (module, item["groupId"], item["artifactId"])
+            if key not in used:
+                continue
+            managed.setdefault(key, {
+                "version": item["version"],
+                "managedBy": owner,
+                "platformKind": source.get("platformKind"),
+            })
 
-    # Local non-import pins override imported managed versions (Maven direct
-    # declaration override). First local pin for a GA wins among local pins.
-    local_applied: set = set()
-    for pin in scan.get("managedPins") or []:
-        gid, aid, ver = pin.get("groupId"), pin.get("artifactId"), pin.get("version")
-        if not gid or not aid or not ver:
+    for dep in dependencies:
+        if dep.get("isPlatform") or dep.get("_unresolvedVersion"):
             continue
-        ga = (gid, aid)
-        if ga in local_applied:
-            continue
-        local_applied.add(ga)
-        managed_map[ga] = {
-            "version": ver,
-            "managedBy": {"groupId": gid, "artifactId": aid, "version": ver},
-            "platformKind": None,
-        }
-
-    for dep in scan.get("dependencies") or []:
-        if dep.get("isPlatform"):
-            continue
-        gid, aid = dep.get("groupId"), dep.get("artifactId")
-        if not gid or not aid:
-            continue
-        info = managed_map.get((gid, aid))
+        key = (_management_module(dep), dep.get("groupId"), dep.get("artifactId"))
+        info = managed.get(key)
         if not info:
             continue
         explicit = dep.get("version")
-        if explicit:
-            if (
-                info.get("platformKind") == "enforcedPlatform"
-                and explicit != info["version"]
-            ):
-                dep["effectiveVersion"] = info["version"]
-                dep["managedBy"] = info["managedBy"]
+        if explicit and (
+            info["platformKind"] != "enforcedPlatform" or explicit == info["version"]
+        ):
             continue
         dep["effectiveVersion"] = info["version"]
         dep["managedBy"] = info["managedBy"]
@@ -8519,7 +8545,7 @@ def detect_dependency_conflicts(
     """
     if ctx is None:
         ctx = build_resolution_context({"projectPath": project_path})
-    scan = scan_project(project_path)
+    scan = scan_project(project_path, ctx=ctx)
     if scan.get("resolvedBy") == "gradle":
         return _detect_conflicts_from_gradle_scan(scan)
     # A failed Gradle resolve must not BOM-guess or fall back to a POM graph.
@@ -8538,8 +8564,6 @@ def detect_dependency_conflicts(
             "errors": errors,
             "notes": notes,
         }
-    apply_bom_managed_versions(scan, ctx)
-
     detected_bs = scan.get("buildSystem") or "unknown"
     bs = (build_system or detected_bs or "unknown").lower()
     if bs not in ("maven", "gradle"):
@@ -13409,7 +13433,9 @@ def _maven_management_xml(sections: Dict[str, str]) -> str:
     )
 
 
-def _maven_dependencies(sections: Dict[str, str]) -> List[Dict]:
+def _maven_dependencies(
+    sections: Dict[str, str], props: Optional[Dict[str, str]] = None
+) -> List[Dict]:
     deps = []
     for name, block in _maven_children(sections.get("dependencies", "")):
         if name != "dependency":
@@ -13419,21 +13445,22 @@ def _maven_dependencies(sections: Dict[str, str]) -> List[Dict]:
         aid_m = fields.get("artifactId")
         if not gid_m or not aid_m:
             continue
-        group_id = gid_m.strip()
-        artifact_id = aid_m.strip()
-        ver_m = fields.get("version")
-        version = ver_m.strip() if ver_m else None
-        if version and version.startswith("${"):
-            version = None
-        scope_m = fields.get("scope")
-        scope = scope_m.strip() if scope_m else "compile"
-        configuration = SCOPE_TO_CONFIG.get(scope, "implementation")
-        deps.append({
+        group_id = _interpolate_pom_props(gid_m.strip(), props or {})
+        artifact_id = _interpolate_pom_props(aid_m.strip(), props or {})
+        declared = fields.get("version", "").strip()
+        version = _interpolate_pom_props(declared, props or {}) or None
+        scope = _interpolate_pom_props(fields.get("scope", "").strip(), props or {})
+        row: Dict[str, Any] = {
             "groupId": group_id,
             "artifactId": artifact_id,
             "version": version,
-            "configuration": configuration,
-        })
+            "configuration": SCOPE_TO_CONFIG.get(scope or "compile", "implementation"),
+        }
+        if declared and (not version or "${" in version):
+            # An unresolved explicit value cannot inherit a different pin.
+            row["version"] = None
+            row["_unresolvedVersion"] = True
+        deps.append(row)
     return deps
 
 
@@ -14392,45 +14419,207 @@ def _maven_reactor_poms(
     return modules
 
 
+class _MavenPom(NamedTuple):
+    path: Optional[str]
+    gav: Optional[Tuple[str, str, str]]
+    xml: str
+    props: Dict[str, str]
+
+
+def _maven_pom(
+    sections: Dict[str, str],
+    path: Optional[str] = None,
+    published: Optional[Tuple[str, str, str]] = None,
+) -> _MavenPom:
+    """Only direct project fields can describe the identity and management."""
+    xml = _maven_management_xml(sections)
+    props = _parse_pom_properties(xml)
+    props.update(_pom_project_property_defaults(xml, published[2] if published else None))
+    group = _interpolate_pom_props(props.get("project.groupId"), props)
+    artifact = _interpolate_pom_props(props.get("project.artifactId"), props)
+    version = _interpolate_pom_props(props.get("project.version"), props)
+    gav = published
+    if group and artifact and version and not any("${" in s for s in (group, artifact, version)):
+        gav = (group, artifact, version)
+    return _MavenPom(path, gav, xml, props)
+
+
+class _MavenManagement:
+    """Per-scan POM lookup shared by parent chains and BOM imports."""
+
+    def __init__(
+        self, project_root: str, modules: Dict[str, Dict[str, str]],
+        ctx: Optional["ResolutionContext"], issues: List[Dict],
+    ) -> None:
+        self.root = Path(project_root).resolve()
+        self.ctx = ctx
+        self.issues = issues
+        self.deadline = time.monotonic() + TOOL_DEADLINE
+        self.files = {path: _maven_pom(sections, path) for path, sections in modules.items()}
+        self.reactor: Dict[Tuple[str, str, str], Optional[_MavenPom]] = {}
+        self.external: Dict[Tuple[str, str, str], Optional[_MavenPom]] = {}
+        for pom in self.files.values():
+            if pom.gav:
+                # Duplicate coordinates cannot select a sibling by traversal order.
+                self.reactor[pom.gav] = None if pom.gav in self.reactor else pom
+
+    def _local_parent(self, path: str, relative: str) -> Optional[_MavenPom]:
+        """Resolve relativePath only for local POMs and inside this project."""
+        if Path(relative).anchor:
+            return None
+        try:
+            candidate = (self.root / path).parent / relative
+            if candidate.is_dir():
+                candidate /= "pom.xml"
+            candidate = candidate.resolve()
+            key = candidate.relative_to(self.root).as_posix()
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if key in self.files:
+            return self.files[key]
+        content = _read_pom_file(candidate)
+        if not content:
+            return None
+        pom = _maven_pom(_maven_project_sections(content), key)
+        self.files[key] = pom
+        return pom
+
+    def _lookup(
+        self, gav: Tuple[str, str, str], *, reactor: bool = True
+    ) -> Optional[_MavenPom]:
+        if reactor and self.reactor.get(gav):
+            return self.reactor[gav]
+        if gav in self.external:
+            return self.external[gav]
+        if self.ctx is None or time.monotonic() >= self.deadline:
+            return None
+        content = locate_pom(*gav, self.ctx, deadline_monotonic=self.deadline)
+        model = _maven_pom(_maven_project_sections(content), published=gav) if content else None
+        self.external[gav] = model if model and model.xml and model.gav == gav else None
+        return self.external[gav]
+
+    def expand(self, gav: Tuple[str, str, str], path: str, ctx: "ResolutionContext") -> List[Dict]:
+        def read(group: str, artifact: str, version: str, _ctx: "ResolutionContext") -> Optional[str]:
+            model = self._lookup((group, artifact, version))
+            if model is not None:
+                return model.xml
+            self.issues.append({
+                "path": path, "reason": f"Unavailable POM {group}:{artifact}:{version} in BOM expansion.",
+            })
+            return None
+
+        return expand_bom(*gav, ctx, _pom_reader=read)
+
+    def chain(self, path: str) -> List[_MavenPom]:
+        """Child first. A modules entry never establishes inheritance."""
+        chain = [self.files[path]]
+        while True:
+            child = chain[-1]
+            parent = _parse_maven_parent(child.xml)
+            if not parent:
+                return chain
+            if len(chain) > _MAX_PARENT_CHAIN_DEPTH:
+                reason = "Parent POM depth limit reached."
+                break
+            relative = parent.get("relativePath")
+            local = self._local_parent(child.path, relative) if child.path and relative else None
+            # A CI-friendly parent version may use a property set in the
+            # local parent. Require an exact coordinate before inheriting it.
+            props = {**(local.props if local else {}), **child.props}
+            gav = _resolved_parent_gav(child.xml, props)
+            if not gav:
+                reason = "Cannot resolve parent POM coordinates."
+                break
+            if any(pom.gav == gav for pom in chain):
+                reason = "Cycle in Maven parent declarations."
+                break
+            inherited = local
+            if not local or local.gav != gav:
+                inherited = self._lookup(gav, reactor=bool(relative))
+            if not inherited:
+                reason = f"Parent POM {':'.join(gav)} unavailable."
+                break
+            chain.append(inherited)
+        self.issues.append({"path": path, "reason": reason})
+        return chain
+
+
 def _scan_maven_module(
     sections: Dict[str, str],
-    label: Optional[str],
+    path: str,
+    chain: List[_MavenPom],
     acc: List[Dict],
     managed_pins: List[Dict],
     issues: List[Dict],
 ) -> None:
+    label = os.path.dirname(path) or None
     if sections.get("profiles", "").strip():
         issues.append({
-            "path": f"{label}/pom.xml" if label else "pom.xml",
+            "path": path,
             "reason": "Profile activation was not evaluated. Profile declarations were skipped.",
         })
-    for dep in _maven_dependencies(sections):
-        acc.append({
-            "groupId": dep["groupId"],
-            "artifactId": dep["artifactId"],
-            "version": dep["version"],
-            "source": {"kind": "module-direct", "file": "pom.xml", "module": label},
-            "usages": [{"module": label, "configuration": dep["configuration"]}],
-        })
-    # Import-scope BOMs → platform-tagged deps; non-import pins → managedPins (#286).
-    for entry in parse_dependency_management(_maven_management_xml(sections)):
-        if entry["isImportBom"] and entry.get("version"):
-            acc.append({
-                "groupId": entry["groupId"],
-                "artifactId": entry["artifactId"],
-                "version": entry["version"],
-                "isPlatform": True,
-                "platformKind": "platform",
-                "source": {"kind": "module-direct", "file": "pom.xml", "module": label},
-                "usages": [{"module": label, "configuration": "import"}],
+    # Interpolate inherited templates with this consumer's property overrides.
+    props: Dict[str, str] = {}
+    for model in reversed(chain):
+        props.update(model.props)
+    needed: Set[Tuple[str, str]] = set()
+    for dep in _maven_dependencies(sections, props):
+        if not dep["groupId"] or not dep["artifactId"] or any(
+            "${" in dep[k] for k in ("groupId", "artifactId")
+        ):
+            issues.append({"path": path, "reason": "Unresolved property in dependency coordinates."})
+            continue
+        if dep.get("_unresolvedVersion"):
+            issues.append({
+                "path": path,
+                "reason": f"Unresolved explicit version of {dep['groupId']}:{dep['artifactId']}.",
             })
-        elif not entry["isImportBom"] and entry.get("version"):
-            managed_pins.append({
-                "groupId": entry["groupId"],
-                "artifactId": entry["artifactId"],
-                "version": entry["version"],
-                "module": label,
-            })
+        elif not dep["version"]:
+            needed.add((dep["groupId"], dep["artifactId"]))
+        configuration = dep.pop("configuration")
+        dep["source"] = {"kind": "module-direct", "file": "pom.xml", "module": label}
+        dep["usages"] = [{"module": label, "configuration": configuration}]
+        acc.append(dep)
+
+    for depth, model in enumerate(chain):
+        if depth and not needed:
+            break
+        owner = {"kind": "pom"}
+        if model.path:
+            owner["file"] = model.path
+        if model.gav:
+            owner.update(zip(("groupId", "artifactId", "version"), model.gav))
+        for entry in parse_dependency_management(model.xml, props):
+            # A large parent can manage thousands of unrelated dependencies.
+            # Retain only the inherited pins this consumer could actually use.
+            if depth and not entry["isImportBom"] and (entry["groupId"], entry["artifactId"]) not in needed:
+                continue
+            if entry.get("_unresolvedVersion"):
+                issues.append({
+                    "path": path,
+                    "reason": f"Unresolved managed version of {entry['groupId']}:{entry['artifactId']}.",
+                })
+            elif not entry.get("version"):
+                continue
+            coordinate = {k: entry[k] for k in ("groupId", "artifactId", "version")}
+            if entry["isImportBom"] and not depth and entry.get("version"):
+                # Only a declared import is itself a row in this module.
+                acc.append({
+                    **coordinate,
+                    "isPlatform": True,
+                    "platformKind": "platform",
+                    "source": {"kind": "module-direct", "file": "pom.xml", "module": label},
+                    "usages": [{"module": label, "configuration": "import"}],
+                })
+            else:
+                managed_pins.append({
+                    **coordinate,
+                    "module": label,
+                    "parentDepth": depth,
+                    "managedBy": owner,
+                    "isPlatform": entry["isImportBom"],
+                    "_unresolvedVersion": entry.get("_unresolvedVersion", False),
+                })
 
 
 def _module_path_to_dir(project_root: str, module_path: str) -> str:
@@ -16050,9 +16239,8 @@ def _merge_gradle_with_provenance(resolved: List[Dict], provenance: List[Dict]) 
     return merged
 
 
-def scan_project(project_root: str) -> Dict:
-    """Returns {buildSystem, dependencies: [...ScannedDependency],
-    deadRepositoryHints: [...], managedPins: [...]}."""
+def scan_project(project_root: str, *, ctx: Optional["ResolutionContext"] = None) -> Dict:
+    """Scan declarations. Supply the handler context to resolve Maven POMs."""
     build_system = _detect_build_system(project_root)
     dependencies: List[Dict] = []
     dead_repo_hints: List[Dict] = []
@@ -16098,17 +16286,21 @@ def scan_project(project_root: str) -> Dict:
             result["partial"] = resolved["partial"]
         return result
 
-    elif build_system == "maven":
-        for path, sections in _maven_reactor_poms(project_root, maven_issues).items():
-            label = os.path.dirname(path) or None
-            _scan_maven_module(sections, label, dependencies, managed_pins, maven_issues)
-
     result = {
         "buildSystem": build_system,
         "dependencies": dependencies,
         "deadRepositoryHints": dead_repo_hints,
         "managedPins": managed_pins,
     }
+    if build_system == "maven":
+        modules = _maven_reactor_poms(project_root, maven_issues)
+        management = _MavenManagement(project_root, modules, ctx, maven_issues)
+        for path, sections in modules.items():
+            _scan_maven_module(
+                sections, path, management.chain(path), dependencies, managed_pins, maven_issues,
+            )
+        if ctx is not None:
+            apply_bom_managed_versions(result, ctx, _models=management)
     if maven_issues:
         result["partial"] = True
         result["mavenIssues"] = maven_issues
@@ -16425,9 +16617,7 @@ def handle_detect_dependency_conflicts(args: Dict) -> Any:
 def handle_scan_project_dependencies(args: Dict) -> Any:
     project_path = args.get("projectPath") or os.getcwd()
     ctx = build_resolution_context(args)
-    scan = scan_project(project_path)
-    if scan.get("buildSystem") != "gradle":
-        apply_bom_managed_versions(scan, ctx)
+    scan = scan_project(project_path, ctx=ctx)
     return flatten_scan_result(scan)
 
 
@@ -16946,12 +17136,7 @@ def handle_audit_project_dependencies(args: Dict) -> Any:
     # TOOL_DEADLINE in one phase would otherwise just move the same risk to
     # the next. Keep skipped checks visible even in a filtered report.
     deadline_hit = False
-    scan = scan_project(project_path)
-    # BOM guessing is the Maven path only. A failed Gradle scan omits
-    # resolvedBy and must not start guessing (that would treat catalog rows
-    # as Maven-managed versions).
-    if scan.get("buildSystem") != "gradle":
-        apply_bom_managed_versions(scan, ctx)
+    scan = scan_project(project_path, ctx=ctx)
     # Start the budget after the scan: the Gradle resolve alone can take longer
     # than TOOL_DEADLINE and would leave the fan-out phases no time at all.
     # fetch_metadata reads tool_deadline so one silent repository cannot spend
@@ -17819,6 +18004,15 @@ _MAVEN_ISSUES_SCHEMA: Dict[str, Any] = {
         "required": ["path", "reason"],
     },
 }
+_MANAGED_BY_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "kind": {"type": "string", "enum": ["pom", "bom"]},
+        "file": {"type": "string", "description": "Managing project POM relative to the project root."},
+        **_GAV_SCHEMA["properties"],
+    },
+    "required": ["kind"],
+}
 # Per-vulnerability shape built by `_vuln_info_from_osv` — shared by
 # get_dependency_vulnerabilities and get_vulnerability_paths.
 _VULN_ITEM_SCHEMA: Dict[str, Any] = {
@@ -18111,7 +18305,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "scan_project_dependencies",
-        "description": "Scan a local project directory to extract declared dependencies from build files (Gradle, Maven). Applies BOM/platform managed versions (effectiveVersion/managedBy) via network POM fetch when platforms are declared.",
+        "description": "Scan a Gradle or Maven project. Maven management uses each module's declared parents and imports (effectiveVersion, managedBy). Missing parent and BOM POMs may require repository access. Check partial and mavenIssues for incomplete coverage.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -18131,6 +18325,8 @@ TOOLS: List[Dict[str, Any]] = [
                             "groupId": {"type": "string"},
                             "artifactId": {"type": "string"},
                             "version": {"type": ["string", "null"]},
+                            "effectiveVersion": {"type": "string"},
+                            "managedBy": _MANAGED_BY_SCHEMA,
                             "configuration": {"type": "string"},
                             "module": {"type": ["string", "null"]},
                             "source": {"type": "string"},
@@ -18716,6 +18912,8 @@ TOOLS: List[Dict[str, Any]] = [
                             "currentStability": {"type": "string"},
                             "candidates": {"type": "array", "items": _CANDIDATE_SCHEMA},
                             "relocatedTo": _GAV_SCHEMA,
+                            "effectiveVersion": {"type": "string"},
+                            "managedBy": _MANAGED_BY_SCHEMA,
                             "source": {"type": "object"},
                             "usages": {"type": "array"},
                             "module": {"type": ["string", "null"]},

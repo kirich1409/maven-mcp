@@ -29,6 +29,8 @@ version-freshness or vulnerability checking.
    classpaths. If `mavenIssues` is present, give each `path` and `reason`. Profile activation
    depends on the Maven invocation. Do not describe a partial scan as a complete inventory.
    Name any module that was skipped and keep the rows from modules that were read.
+   When `version` is null, show `effectiveVersion` if available and name the managing
+   POM or imported BOM from `managedBy`. A sibling module can use a different version.
 
 2. Present the inventory grouped by `sourceKind` (`catalog-library` / `catalog-plugin` /
    `module-direct` / `plugins-dsl` / `buildscript-classpath` / `gradle-resolved`), each with

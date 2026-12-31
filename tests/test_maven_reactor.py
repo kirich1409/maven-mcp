@@ -4,7 +4,7 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
-from _helpers import server, temp_project
+from _helpers import empty_ctx, server, temp_project
 from test_output_schemas import validate_against_schema
 
 
@@ -30,6 +30,19 @@ def _modules(*names):
 
 def _project(*parts):
     return "<project>" + "".join(parts) + "</project>"
+
+
+def _gav(artifact, version="1"):
+    return f"<groupId>g</groupId><artifactId>{artifact}</artifactId><version>{version}</version>"
+
+
+def _parent(artifact, relative=None):
+    path = "" if relative is None else f"<relativePath>{relative}</relativePath>"
+    return f"<parent>{_gav(artifact)}{path}</parent>"
+
+
+def _bom(artifact, version="1"):
+    return _dependency(version, artifact=artifact, extra="<type>pom</type><scope>import</scope>")
 
 
 def _scan_and_audit(root, *, only_issues=False):
@@ -205,3 +218,193 @@ class MavenReactorTest(unittest.TestCase):
         self.assertEqual({i["path"] for i in scan["mavenIssues"]}, {
             "linked/pom.xml", "../outside/pom.xml",
         })
+
+
+class MavenManagementTest(unittest.TestCase):
+    def test_scoped_pins_without_parent_information(self):
+        scan = {
+            "buildSystem": "maven",
+            "dependencies": [
+                {"groupId": "g", "artifactId": "lib", "version": None, "source": {"module": "app"}},
+                {"groupId": "g", "artifactId": "lib", "version": None, "usages": [{"module": "lib"}]},
+                {"groupId": "g", "artifactId": "lib", "version": None, "module": "other"},
+            ],
+            "managedPins": [
+                {"groupId": "g", "artifactId": "lib", "version": "1", "module": "app"},
+                {"groupId": "g", "artifactId": "lib", "version": "2", "module": "lib"},
+            ],
+        }
+        server.apply_bom_managed_versions(scan, empty_ctx())
+        self.assertEqual([d.get("effectiveVersion") for d in scan["dependencies"]], ["1", "2", None])
+
+    def test_sibling_order_local_override_distinct_imports_and_parent_chain(self):
+        # Maven builds inherited dependency management before processing
+        # imports. A direct parent pin wins even over a child import.
+        files = {
+            "base/pom.xml": _project(
+                _gav("base"), _management(_dependency("7", artifact="base-lib")),
+            ),
+            "parent/pom.xml": _project(
+                _parent("base", "../base/pom.xml"), _gav("parent"),
+                "<properties><x.version>5</x.version></properties>",
+                _management(
+                    _dependency("1.0", artifact="a"), _bom("bom-a"),
+                    _dependency("${x.version}", artifact="x"),
+                    _dependency("9", artifact="explicit"),
+                ),
+            ),
+            "bom-a/pom.xml": _project(
+                _gav("bom-a"), _management(
+                    _dependency("1.1", artifact="a"), _dependency("1.2", artifact="b"),
+                    _dependency("1.3", artifact="inherited"),
+                ),
+            ),
+            "bom-b/pom.xml": _project(
+                _gav("bom-b"), _management(
+                    _dependency("2.1", artifact="a"), _dependency("2.2", artifact="b"),
+                ),
+            ),
+            "standalone/pom.xml": _project(
+                _gav("standalone"), _dependencies(_dependency(artifact="a"), _dependency()),
+            ),
+        }
+        for module, bom, version in (("app", "bom-b", "1"), ("lib", "bom-a", "2")):
+            files[f"{module}/pom.xml"] = _project(
+                _parent("parent", "../parent"), _gav(module),
+                f"<properties><x.version>{version}.5</x.version></properties>",
+                _management(_bom(bom), _dependency(version), _dependency("3", artifact="base-lib"))
+                if module == "app" else _management(_bom(bom), _dependency(version)),
+                _dependencies(
+                    _dependency(), _dependency(artifact="a"), _dependency(artifact="b"),
+                    _dependency(artifact="x"), _dependency(artifact="inherited"),
+                    _dependency(artifact="base-lib"), _dependency("6", artifact="explicit"),
+                    _dependency("${x.version}", artifact="property"),
+                ),
+            )
+        modules = [path.split("/")[0] for path in files]
+        for order in (modules, list(reversed(modules))):
+            files["pom.xml"] = _project(
+                _gav("aggregate"), _modules(*order),
+                _management(_dependency("99"), _dependency("99", artifact="a")),
+            )
+            with self.subTest(order=order), temp_project(files) as root, unittest.mock.patch.object(
+                server, "locate_pom", side_effect=AssertionError("all models are in this reactor")
+            ):
+                scan, audit = _scan_and_audit(root)
+            for result, field in ((scan, "version"), (audit, "currentVersion")):
+                self.assertNotIn("partial", result)
+                rows = {(d["module"], d["artifactId"]): d for d in result["dependencies"]}
+                self.assertEqual(len(result["dependencies"]), len(rows))
+                for module, pin, imported, owner, base_version in (
+                    ("app", "1", "2.2", "bom-b", "3"), ("lib", "2", "1.2", "bom-a", "7"),
+                ):
+                    expected = {
+                        "lib": pin, "a": "1.0", "b": imported, "x": f"{pin}.5",
+                        "inherited": "1.3", "base-lib": base_version,
+                        "explicit": "6", "property": f"{pin}.5",
+                    }
+                    for artifact, version in expected.items():
+                        row = rows[module, artifact]
+                        actual = row.get(field) if result is audit else row.get(field) or row.get("effectiveVersion")
+                        self.assertEqual(actual, version, (module, artifact))
+                    self.assertEqual(rows[module, "lib"]["managedBy"]["file"], f"{module}/pom.xml")
+                    self.assertEqual(rows[module, "a"]["managedBy"]["file"], "parent/pom.xml")
+                    self.assertEqual(rows[module, "b"]["managedBy"], {
+                        "kind": "bom", "groupId": "g", "artifactId": owner, "version": "1",
+                    })
+                    self.assertEqual(rows[module, "inherited"]["managedBy"]["artifactId"], "bom-a")
+                    self.assertNotIn("managedBy", rows[module, "explicit"])
+                    self.assertNotIn("managedBy", rows[module, "property"])
+                self.assertEqual(rows["lib", "base-lib"]["managedBy"]["file"], "base/pom.xml")
+                for artifact in ("a", "lib"):
+                    standalone = rows["standalone", artifact]
+                    self.assertIsNone(standalone.get(field))
+                    self.assertNotIn("effectiveVersion", standalone)
+                    self.assertNotIn("managedBy", standalone)
+
+    def test_mismatched_local_parent_does_not_override_published_parent(self):
+        files = {
+            "pom.xml": _project(_gav("aggregator"), _modules("a", "b"), _management(_dependency("99"))),
+            "a/pom.xml": _project(_parent("published"), _gav("a"), _dependencies(_dependency())),
+            "b/pom.xml": _project(_parent("published", ""), _gav("b"), _dependencies(_dependency())),
+        }
+        parent = _project(_gav("published"), _management(_dependency("2")))
+        with temp_project(files) as root, unittest.mock.patch.object(
+            server, "locate_pom", return_value=parent
+        ) as fetch:
+            scan, audit = _scan_and_audit(root)
+        # One parent read per tool call, shared between both modules.
+        self.assertEqual(fetch.call_count, 2)
+        for result in (scan, audit):
+            self.assertEqual([d["effectiveVersion"] for d in result["dependencies"]], ["2", "2"])
+            for row in result["dependencies"]:
+                self.assertEqual(row["managedBy"], {
+                    "kind": "pom", "groupId": "g", "artifactId": "published", "version": "1",
+                })
+
+    def test_parent_cycle_and_missing_parent_leave_no_guessed_pin(self):
+        files = {
+            "pom.xml": _project(_gav("aggregate"), _modules("a", "b", "c"), _management(_dependency("9"))),
+            "a/pom.xml": _project(_parent("b", "../b"), _gav("a"), _dependencies(_dependency())),
+            "b/pom.xml": _project(_parent("a", "../a"), _gav("b")),
+            "c/pom.xml": _project(_parent("missing"), _gav("c"), _dependencies(_dependency())),
+        }
+        with temp_project(files) as root, unittest.mock.patch.object(server, "locate_pom", return_value=None):
+            scan, audit = _scan_and_audit(root)
+        for out in (scan, audit):
+            self.assertTrue(out["partial"])
+            self.assertEqual({i["path"] for i in out["mavenIssues"]}, {"a/pom.xml", "b/pom.xml", "c/pom.xml"})
+            self.assertTrue(all("effectiveVersion" not in d for d in out["dependencies"]))
+
+    def test_unresolved_explicit_property_does_not_inherit_a_pin(self):
+        pom = _project(_management(_dependency("1")), _dependencies(_dependency("${unknown}")))
+        with temp_project({"pom.xml": pom}) as root:
+            scan, audit = _scan_and_audit(root)
+        for out in (scan, audit):
+            self.assertTrue(out["partial"])
+            self.assertIn("Unresolved explicit version", out["mavenIssues"][0]["reason"])
+            row = out["dependencies"][0]
+            self.assertNotIn("effectiveVersion", row)
+            self.assertNotIn("currentVersion", row)
+            self.assertNotIn("_unresolvedVersion", row)
+
+    def test_missing_import_and_unresolved_managed_override_are_partial(self):
+        files = {
+            "pom.xml": _project(_gav("root"), _modules("child"), _management(_dependency("1"))),
+            "child/pom.xml": _project(
+                _parent("root"), _gav("child"),
+                _management(_bom("missing-bom"), _dependency("${unknown}")),
+                _dependencies(_dependency()),
+            ),
+        }
+        with temp_project(files) as root, unittest.mock.patch.object(server, "locate_pom", return_value=None):
+            scan, audit = _scan_and_audit(root)
+        for out in (scan, audit):
+            self.assertTrue(out["partial"])
+            reasons = [i["reason"] for i in out["mavenIssues"]]
+            self.assertTrue(any("missing-bom" in reason for reason in reasons))
+            self.assertTrue(any("Unresolved managed version" in reason for reason in reasons))
+            dep = next(d for d in out["dependencies"] if d["artifactId"] == "lib")
+            self.assertNotIn("effectiveVersion", dep)
+            self.assertNotIn("currentVersion", dep)
+
+    def test_explicit_parent_path_outside_reactor_is_not_scanned_as_a_module(self):
+        files = {
+            "pom.xml": _project(_gav("root"), _modules("child")),
+            "base/pom.xml": _project(
+                _gav("base"), _management(_dependency("8")),
+                _dependencies(_dependency("9", artifact="parent-only")),
+            ),
+            "child/pom.xml": _project(
+                _parent("base", "../base/pom.xml"), _gav("child"), _dependencies(_dependency()),
+            ),
+        }
+        with temp_project(files) as root, unittest.mock.patch.object(
+            server, "locate_pom", side_effect=AssertionError("parent available locally")
+        ):
+            scan, audit = _scan_and_audit(root)
+        for out in (scan, audit):
+            self.assertEqual(len(out["dependencies"]), 1)
+            dep = out["dependencies"][0]
+            self.assertEqual(dep["effectiveVersion"], "8")
+            self.assertEqual(dep["managedBy"]["file"], "base/pom.xml")

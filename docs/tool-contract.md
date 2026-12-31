@@ -73,6 +73,10 @@ Maven scan and audit read application dependencies from `project/dependencies`. 
 
 The reactor walk follows project-level module declarations inside the project root. It ignores commented declarations and visits each canonical POM once. A missing, unreadable or empty POM, a cycle, an out-of-project path or an omitted child beyond five levels also sets `partial: true` and adds a `mavenIssues` entry. A leaf at the limit is complete. A skipped module contributes no rows. The audit summary covers only the dependencies that were scanned.
 
+For Maven, a module inherits management through its declared `parent` chain. Listing a module under `modules` only includes it in the scan. An explicit dependency version wins. Direct managed pins are applied before imported BOMs. Among pins, and separately among imports, a nearer POM takes precedence and the first matching declaration in that POM wins. A child property can override an inherited version expression. The scanner searches the project for a matching parent or BOM, then uses local caches and the configured repository scope. Unavailable models and unresolved version expressions appear in `mavenIssues`.
+
+For example, when `app/pom.xml` omits a dependency version and `parent/pom.xml` manages it at `1.4`, the scan reports `version: null`, `effectiveVersion: "1.4"` and `managedBy` with `kind: "pom"` and `file: "parent/pom.xml"`. A published parent is identified by its coordinates. For an import, `managedBy.kind` is `bom` and the coordinates identify the imported BOM. The audit uses `1.4` as `currentVersion` for that module and carries the same management fields. Check each module separately before suggesting an edit.
+
 ### `audit_project_dependencies`
 
 Goal: one report on the dependencies the project already has. Available updates are part of that report. The vulnerability, license, and health facts are about the pinned version, not about a version the server picked.

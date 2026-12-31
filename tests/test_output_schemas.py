@@ -693,9 +693,12 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
     def test_scan_project_dependencies(self):
         pom = (
             "<project><profiles><profile><id>ci</id></profile></profiles>"
-            "<dependencies><dependency>"
+            "<groupId>com.example</groupId><artifactId>app</artifactId><version>1</version>"
+            "<dependencyManagement><dependencies><dependency>"
             "<groupId>com.example</groupId><artifactId>lib</artifactId>"
-            "<version>1.2.3</version></dependency></dependencies></project>"
+            "<version>1.2.3</version></dependency></dependencies></dependencyManagement>"
+            "<dependencies><dependency><groupId>com.example</groupId><artifactId>lib</artifactId>"
+            "</dependency></dependencies></project>"
         )
         with temp_project({"pom.xml": pom}) as root:
             out = self._dispatch("scan_project_dependencies", {"projectPath": root})
@@ -795,11 +798,14 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
         pom = (
             "<project>"
             "<profiles><profile><id>ci</id></profile></profiles>"
+            "<groupId>com.example</groupId><artifactId>app</artifactId><version>1</version>"
             "<repositories><repository><id>nexus</id>"
             "<url>https://nexus.example.com/m2</url></repository></repositories>"
-            "<dependencies><dependency>"
+            "<dependencyManagement><dependencies><dependency>"
             "<groupId>com.example</groupId><artifactId>lib</artifactId>"
-            "<version>1.2.3</version></dependency></dependencies></project>"
+            "<version>1.2.3</version></dependency></dependencies></dependencyManagement>"
+            "<dependencies><dependency><groupId>com.example</groupId><artifactId>lib</artifactId>"
+            "</dependency></dependencies></project>"
         )
         osv = [{
             "capabilityUnavailable": "truncated",
