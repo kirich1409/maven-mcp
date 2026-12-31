@@ -1,14 +1,18 @@
 """Module/configuration attribution of Gradle-selected versions (#76)."""
 
+import json
+import os
 import unittest
 from unittest.mock import patch
 
 from _helpers import server, temp_project, write_fake_gradlew
 
 
-def _module(name, version="2.0", configuration="runtimeClasspath", inputs=("implementation",)):
+def _module(name, version="2.0", configuration="runtimeClasspath", inputs=("implementation",), *, build_file=None):
+    marker = "" if build_file is None else f"===MAVEN_MCP_BUILD_FILE=== {json.dumps(build_file)}\n"
     return (
         f"===MAVEN_MCP_MODULE=== {name}\n"
+        f"{marker}"
         f"===MAVEN_MCP_CONFIG=== {configuration}\n"
         + "".join(f"===MAVEN_MCP_CONFIG_INPUT=== {item}\n" for item in inputs)
         + f"g:a:{version}\n"
@@ -31,6 +35,133 @@ class GradleProvenanceTest(unittest.TestCase):
                 "projectPath": root, "includeVulnerabilities": False,
             })
         return scan["dependencies"], audit["dependencies"]
+
+    def test_remapped_module_uses_reported_script_even_with_stale_conventional_file(self):
+        script = "modules/app ui/custom.gradle.kts"
+        files = {
+            "settings.gradle.kts": (
+                'include(":app")\nproject(":app").projectDir = file("modules/app ui")\n'
+                'project(":app").buildFileName = "custom.gradle.kts"\n'
+            ),
+            "app/build.gradle": "dependencies { implementation 'g:a:1.0' }",
+            script: 'dependencies { implementation("g:a:2.0") }',
+        }
+        # A second incomplete dump must not replace the first module's file.
+        dump = _module(":app", build_file=script)
+        dump += _module(":app", build_file="app/build.gradle").split("===MAVEN_MCP_MODULE_END===")[0]
+        scan, audit = self._scan_and_audit(files, dump)
+        self.assertEqual(len(scan), 1)
+        self.assertEqual(len(audit), 1)
+        self.assertEqual(scan[0]["source"], script)
+        self.assertEqual(audit[0]["source"]["file"], script)
+        self.assertEqual(scan[0]["sources"][0]["requestedVersion"], "2.0")
+        self.assertFalse(audit[0]["sourceAmbiguous"])
+
+    def test_inaccessible_reported_script_never_falls_back_to_guessing(self):
+        files = {
+            "settings.gradle": 'include ":app"',
+            "app/build.gradle": "dependencies { implementation 'g:a:1.0' }",
+        }
+        for path in ("", "missing/build.gradle", "../outside.gradle", "/outside.gradle", ["invalid"]):
+            with self.subTest(path=path):
+                scan, audit = self._scan_and_audit(files, _module(":app", build_file=path))
+                for rows in (scan, audit):
+                    self.assertEqual(len(rows), 1)
+                    self.assertTrue(rows[0]["sourceAmbiguous"])
+                    self.assertEqual(rows[0]["sources"], [])
+
+    def test_build_file_mapping_cannot_read_scripts_outside_the_project(self):
+        with temp_project({"outside.gradle": "dependencies { implementation 'g:a:1.0' }"}) as outer:
+            root = os.path.join(outer, "project")
+            os.mkdir(root)
+            script = os.path.join(outer, "outside.gradle")
+            paths = [script, "../outside.gradle"]
+            try:
+                os.symlink(script, os.path.join(root, "linked.gradle"))
+                paths.append("linked.gradle")
+            except OSError:
+                pass  # Some Windows test environments disallow symlinks.
+            for path in paths:
+                with self.subTest(path=path):
+                    result = server._collect_gradle_provenance(root, build_files={":app": path})
+                    self.assertEqual(result["dependencies"], [])
+
+    def test_default_and_additional_catalogs_can_both_supply_declarations(self):
+        files = {
+            "settings.gradle": (
+                'dependencyResolutionManagement { versionCatalogs { '
+                'create("tools") { from(files("gradle/extra.versions.toml")) } } }'
+            ),
+            "build.gradle": (
+                "dependencies { implementation(libs.main); implementation('g:a:1.0'); "
+                "implementation(tools.extra) }"
+            ),
+            "gradle/libs.versions.toml": '[libraries]\nmain = { module = "g:a", version = "2.0" }\n',
+            "gradle/extra.versions.toml": '[libraries]\nextra = { module = "g:b", version = "1.5" }\n',
+        }
+        dump = _module(":").replace("g:a:2.0", "g:a:2.0\ng:a:2.0\ng:b:1.5")
+        scan, audit = self._scan_and_audit(files, dump)
+        for rows in (scan, audit):
+            self.assertEqual(len(rows), 2)
+            a, b = sorted(rows, key=lambda row: row["artifactId"])
+            self.assertTrue(a["sourceAmbiguous"])
+            self.assertEqual({s["requestedVersion"] for s in a["sources"]}, {"1.0", "2.0"})
+            self.assertEqual({s.get("alias") for s in a["sources"]}, {None, "main"})
+            self.assertFalse(b["sourceAmbiguous"])
+            self.assertEqual(b["sources"][0]["catalogName"], "tools")
+
+    def test_default_catalog_renaming_and_explicit_replacement(self):
+        files = {
+            "gradle/libs.versions.toml": '[libraries]\nmain = { module = "g:a", version = "2.0" }\n',
+            "gradle/other.toml": '[libraries]\nmain = { module = "g:a", version = "1.0" }\n',
+        }
+        for setting, name, pin in (
+            ('defaultLibrariesExtensionName.set("deps")', "deps", "2.0"),
+            ("defaultLibrariesExtensionName = 'deps'", "deps", "2.0"),
+            ("versionCatalogs { libs { from(files('gradle/other.toml')) } }", "libs", "1.0"),
+        ):
+            with self.subTest(setting=setting):
+                files["settings.gradle"] = "dependencyResolutionManagement { " + setting + " }"
+                files["build.gradle"] = f"dependencies {{ implementation({name}.main) }}"
+                scan, audit = self._scan_and_audit(files, _module(":"))
+                for rows in (scan, audit):
+                    self.assertEqual(len(rows), 1)
+                    self.assertEqual(rows[0]["sources"][0]["catalogName"], name)
+                    self.assertEqual(rows[0]["sources"][0]["requestedVersion"], pin)
+
+    def test_groovy_catalog_shorthand_keeps_the_alias_as_a_competing_source(self):
+        files = {
+            "gradle/libs.versions.toml": '[libraries]\nmain_lib = "g:a:2.0"\n',
+            "build.gradle": "dependencies {\n  implementation libs.main.lib\n  implementation 'g:a:1.0'\n}",
+        }
+        scan, audit = self._scan_and_audit(files, _module(":"))
+        for rows in (scan, audit):
+            self.assertEqual(len(rows), 1)
+            self.assertTrue(rows[0]["sourceAmbiguous"])
+            alias = next(source for source in rows[0]["sources"] if "alias" in source)
+            self.assertEqual((alias["alias"], alias["requestedVersion"]), ("main_lib", "2.0"))
+
+    def test_constraints_neither_add_direct_edges_nor_compete_with_declarations(self):
+        files = {
+            "build.gradle.kts": (
+                'val message = "constraints { is syntax, not a declaration"\n'
+                'dependencies {\n'
+                '  constraints { implementation("g:a:2.0") { because("align versions") } }\n'
+                '  implementation("g:parent:1.0")\n'
+                '  constraints { implementation("g:b:2.0") }\n'
+                '}'
+            ),
+        }
+        dump = _module(":").replace("g:a:2.0", "g:parent:1.0")
+        scan, audit = self._scan_and_audit(files, dump)
+        for rows in (scan, audit):
+            self.assertEqual([row["artifactId"] for row in rows], ["parent"])
+        files["build.gradle.kts"] += '\ndependencies { implementation("g:a:1.0") }\n'
+        scan, audit = self._scan_and_audit(files, dump.replace("g:parent:1.0", "g:parent:1.0\ng:a:2.0"))
+        for rows in (scan, audit):
+            direct = next(row for row in rows if row["artifactId"] == "a")
+            self.assertFalse(direct["sourceAmbiguous"])
+            self.assertEqual([s["requestedVersion"] for s in direct["sources"]], ["1.0"])
 
     def test_scoped_pins_substitution_and_unused_alias_in_either_order(self):
         files = {

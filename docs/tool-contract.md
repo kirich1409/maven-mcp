@@ -125,7 +125,11 @@ Returns `buildSystem`, `dependencies[]` (`groupId`, `artifactId`, `version`, whe
 
 For Gradle, a row with `resolvedBy: "gradle"` gives the selected `version`, one consuming `module` and the resolved `configuration`. Each entry in `sources[]` identifies a matching declaration in that module, its declaring configuration and its `requestedVersion` before selection. For example, `:app` might request `1.0` on `implementation` in `app/build.gradle.kts` and resolve `2.0` on `runtimeClasspath`. A platform or constraint can select a different version. A versionless declaration has `requestedVersion: null`.
 
-Direct declarations give a project-relative `file`. Catalog references give `tomlPath`, `catalogName` and `alias`. When several declarations could explain a usage or none was found, `sourceAmbiguous` is true, `sourceKind` is `gradle-resolved` and `source` is empty. Check the build before proposing an edit.
+Direct declarations give a project-relative `file`. Gradle reports each project's build script, including changes to `projectDir` or `buildFileName`. If `:app` uses `modules/app/build.gradle`, a leftover `app/build.gradle` cannot supply its sources. An inaccessible or out-of-project script leaves the usage unmatched.
+
+Catalog references give `tomlPath`, `catalogName` and `alias`. Additional catalogs can coexist with `gradle/libs.versions.toml`. A literal and a catalog alias for the same module and configuration count as separate declarations, even when only one requests the selected version. When several declarations could explain a usage or none was found, `sourceAmbiguous` is true, `sourceKind` is `gradle-resolved` and `source` is empty. Check the build before proposing an edit.
+
+Gradle's direct rows exclude constraint edges. For example, if the build depends on OkHttp and constrains its transitive Kotlin dependency, only OkHttp appears as direct. A `constraints { ... }` block can affect the selected version without supplying a direct declaration in `sources[]`.
 
 Unused aliases, separate `buildSrc` and `build-logic` declarations, and other unmatched declarations keep their own `resolvedBy: "provenance"` rows. The Gradle conflict check excludes these rows.
 

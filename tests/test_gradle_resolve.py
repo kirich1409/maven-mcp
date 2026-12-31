@@ -77,6 +77,7 @@ class TestGenerateGradleResolveInitScript(unittest.TestCase):
         for marker in (
             "===MAVEN_MCP_MODULE===",
             "===MAVEN_MCP_MODULE_END===",
+            "===MAVEN_MCP_BUILD_FILE===",
             "===MAVEN_MCP_CONFIG===",
             "===MAVEN_MCP_CONFIG_INPUT===",
             "===MAVEN_MCP_CONFIG_ERROR===",
@@ -93,7 +94,14 @@ class TestGenerateGradleResolveInitScript(unittest.TestCase):
         self.assertIn("ModuleComponentIdentifier", script)
         self.assertIn("canBeResolved", script)
         self.assertIn("cfg.hierarchy", script)
+        self.assertIn("pp.buildFile", script)
         self.assertIn("projectsEvaluated", script)
+
+    def test_project_and_buildscript_walks_exclude_constraint_edges(self):
+        project, buildscript = server._generate_gradle_resolve_init_script().split("===MAVEN_MCP_BUILDENV===", 1)
+        for section in (project, buildscript):
+            _, _, _, body = _closure_after(section, "root.dependencies.each")
+            self.assertIn("dep instanceof ResolvedDependencyResult && !dep.isConstraint()", body)
 
     def test_resolution_runs_inside_project_mutable_state(self):
         # Gradle 9 rejects resolving a configuration without the owning
