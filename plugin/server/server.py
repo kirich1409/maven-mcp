@@ -9719,7 +9719,10 @@ def _solr_escape(token: str) -> str:
 # GitHub utilities
 # ---------------------------------------------------------------------------
 
-GITHUB_REPO_RE = re.compile(r"github\.com[/:]([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)")
+GITHUB_REPO_RE = re.compile(
+    r"^(?:scm:[\w.-]+:)?(?:(?:https?|git|ssh)://)?(?:git@)?(?:www\.)?github\.com[/:]"
+    r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?=[/?#]|$)", re.IGNORECASE,
+)
 
 
 def _strip_xml_comments(xml: str) -> str:
@@ -9730,55 +9733,29 @@ def _strip_xml_comments(xml: str) -> str:
     return xml
 
 
+def _project_urls(pom_xml: str) -> List[str]:
+    """Only direct project SCM and home URLs can identify the source."""
+    project = _maven_project_sections(pom_xml)
+    scm = dict(_maven_children(project.get("scm", "")))
+    links = [scm.get(key) for key in ("url", "connection", "developerConnection")]
+    links.append(project.get("url"))
+    return [url.strip() for url in links if url and url.strip()]
+
+
 def extract_github_repo_from_pom(pom_xml: str) -> Optional[Dict[str, str]]:
-    xml = _strip_xml_comments(pom_xml)
-
-    def _parse_github_url(url: str) -> Optional[Dict[str, str]]:
-        m = GITHUB_REPO_RE.search(url)
-        if not m:
-            return None
-        owner = m.group(1)
-        repo = m.group(2).rstrip("/")
-        repo = re.sub(r"\.git$", "", repo)
-        repo = repo.split("/")[0]
-        return {"owner": owner, "repo": repo}
-
-    scm_match = re.search(r"<scm>([\s\S]*?)</scm>", xml)
-    if scm_match:
-        block = scm_match.group(1)
-        for tag in ("url", "connection", "developerConnection"):
-            m = re.search(rf"<{tag}>\s*(.*?)\s*</{tag}>", block)
-            if m:
-                r = _parse_github_url(m.group(1))
-                if r:
-                    return r
-
-    # Fallback: root <url>
-    without_scm = re.sub(r"<scm>[\s\S]*?</scm>", "", xml)
-    m = re.search(r"<url>\s*(.*?)\s*</url>", without_scm)
-    if m:
-        return _parse_github_url(m.group(1))
+    for url in _project_urls(pom_xml):
+        match = GITHUB_REPO_RE.match(url)
+        if match:
+            owner, repo = match.groups()
+            repo = repo.removesuffix(".git")
+            if owner not in (".", "..") and repo not in ("", ".", ".."):
+                return {"owner": owner, "repo": repo}
     return None
 
 
 def extract_scm_url_from_pom(pom_xml: str) -> Optional[str]:
-    xml = _strip_xml_comments(pom_xml)
-
-    def _clean(v: str) -> str:
-        return re.sub(r"^scm:[a-z]+:", "", v, flags=re.IGNORECASE)
-
-    scm_match = re.search(r"<scm>([\s\S]*?)</scm>", xml)
-    if scm_match:
-        block = scm_match.group(1)
-        for tag in ("url", "connection", "developerConnection"):
-            m = re.search(rf"<{tag}>\s*(.*?)\s*</{tag}>", block)
-            if m and m.group(1):
-                return _clean(m.group(1).strip())
-
-    without_scm = re.sub(r"<scm>[\s\S]*?</scm>", "", xml)
-    m = re.search(r"<url>\s*(.*?)\s*</url>", without_scm)
-    if m and m.group(1):
-        return m.group(1).strip()
+    for url in _project_urls(pom_xml):
+        return re.sub(r"^scm:[a-z]+:", "", url, flags=re.IGNORECASE)
     return None
 
 
@@ -11086,11 +11063,15 @@ def discover_github_repo(
     *, errors: Optional[List[Dict[str, Any]]] = None,
 ) -> Optional[Dict[str, str]]:
     """Try POM SCM, then guess from groupId. Returns {owner, repo} or None."""
-    pom = _read_observed_pom(
+    pom = fetch_pom(
         group_id, artifact_id, version, ctx,
         on_failure=lambda code: _changelog_failure(errors, "pom", code),
     )
-    if pom:
+    if pom is not None:
+        if _published_pom_sections(pom, group_id, artifact_id, version) is None:
+            _changelog_failure(errors, "pom", 200)
+            return None
+        ctx.observe_pom(group_id, artifact_id, version, pom)
         r = extract_github_repo_from_pom(pom)
         if r:
             return r
@@ -11123,8 +11104,8 @@ def _androidx_releases_base() -> str:
     return f"{_android_docs_base()}/jetpack/androidx/releases"
 
 _AGP_HEADING_RE = re.compile(
-    r'<h3[^>]*\s+data-text="Android Gradle plugin ([\d][^\s"]*)"[^>]*>',
-    re.IGNORECASE,
+    r'<h3\b[^>]*\s+data-text="Android Gradle plugin ([\d][^\s"]*)"[^>]*>(?:(?!<h[123]\b).)*?</h3>',
+    re.IGNORECASE | re.DOTALL,
 )
 _ANDROIDX_VERSION_HEADING_RE = re.compile(
     r"<h[23][^>]*>\s*Version\s+([\d][^\s<]*)\s*</h[23]>",
@@ -11181,18 +11162,25 @@ def get_agp_version_url(version: str) -> str:
     return f"{get_agp_releases_url(version)}#fixed-issues-agp-{version}"
 
 
-def parse_agp_release_notes(html: str) -> Dict[str, str]:
-    """Parse AGP release-notes HTML into version → plain-text body."""
-    headings: List[Tuple[str, int, int]] = []
-    for match in _AGP_HEADING_RE.finditer(html):
-        headings.append((match.group(1), match.start(), match.end()))
+_DOCS_SECTION_END = re.compile(r"<(?:h[123]|footer|nav|/article|/main)\b", re.IGNORECASE)
+
+
+def _documented_versions(html: str, heading: re.Pattern) -> Dict[str, str]:
+    """Ignore navigation, heading text and unrelated sections after the notes."""
     sections: Dict[str, str] = {}
-    for i, (version, _start, end) in enumerate(headings):
-        content_end = headings[i + 1][1] if i + 1 < len(headings) else len(html)
-        body = html_to_text(html[end:content_end])
+    for match in heading.finditer(html):
+        end = _DOCS_SECTION_END.search(html, match.end())
+        fragment = html[match.end():end.start() if end else len(html)]
+        fragment = re.sub(r"<!--.*?-->|<(script|style)\b[^>]*>.*?</\1>", "", fragment,
+                          flags=re.DOTALL | re.IGNORECASE)
+        body = html_to_text(fragment)
         if body:
-            sections[version] = body
+            sections[match.group(1)] = body
     return sections
+
+
+def parse_agp_release_notes(html: str) -> Dict[str, str]:
+    return _documented_versions(html, _AGP_HEADING_RE)
 
 
 def is_androidx_artifact(group_id: str) -> bool:
@@ -11212,17 +11200,7 @@ def get_androidx_version_url(group_id: str, version: str) -> str:
 
 
 def parse_androidx_release_notes(html: str) -> Dict[str, str]:
-    """Parse AndroidX release-notes HTML into version → plain-text body."""
-    headings: List[Tuple[str, int, int]] = []
-    for match in _ANDROIDX_VERSION_HEADING_RE.finditer(html):
-        headings.append((match.group(1), match.start(), match.end()))
-    sections: Dict[str, str] = {}
-    for i, (version, _start, end) in enumerate(headings):
-        content_end = headings[i + 1][1] if i + 1 < len(headings) else len(html)
-        body = html_to_text(html[end:content_end])
-        if body:
-            sections[version] = body
-    return sections
+    return _documented_versions(html, _ANDROIDX_VERSION_HEADING_RE)
 
 
 def _filter_version_range(versions: List[str], from_v: str, to_v: str) -> List[str]:
