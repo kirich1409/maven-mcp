@@ -30,6 +30,9 @@ version-freshness or vulnerability checking.
    Keep rows from different modules separate. If `sourceAmbiguous` is true, list the
    possible declarations or say none matched. Keep `resolvedBy: "provenance"` rows,
    including unused aliases, separate from the versions selected by Gradle.
+   Use the reported build file even when its directory differs from the module name.
+   Gradle can apply a constraint to a transitive dependency. A constraint alone
+   does not put that dependency in the direct inventory.
 
    For Maven, state that the inventory covers project dependencies and excludes plugin
    classpaths. If `mavenIssues` is present, give each `path` and `reason`. Profile activation

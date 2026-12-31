@@ -30,6 +30,7 @@ If `observedAt` is present, report the cached observation time. Use the row time
 
 2. Present the report:
    - Gradle can select the same `currentVersion` for several modules. Show each usage with its matching `usages[].sources`, including the declared configuration and any differing `requestedVersion`. If `sourceAmbiguous` is true, explain which files could be involved or which usage lacks a match. Do not select an edit target from the first usage.
+   - Use Gradle's reported file for remapped modules. When an alias and a literal both match, keep both visible. Check constraints separately when explaining why Gradle selected a different version.
    - For Maven, include every `mavenIssues` path and reason. The audit excludes plugin classpaths and skips profile declarations. With `partial: true`, qualify the totals as covering the rows that could be scanned. A skipped module is outside those counts. Keep its diagnostic even with `onlyIssues: true`.
    - Keep Maven rows grouped by consuming module and distinguish their `type` and `classifier` when present. For a managed dependency, show `currentVersion` and the POM or BOM identified by `managedBy`. Its version may differ in a sibling module.
    - Candidate table from `dependencies[]` (`currentVersion`, `currentLine`, `candidates`), grouped by

@@ -12949,7 +12949,7 @@ def _parse_toml_catalog(content: str) -> Dict:
                 libraries[alias] = {"groupId": group_id, "artifactId": artifact_id, "version": version}
 
         # Shorthand: alias = "group:artifact:version" or "group:artifact"
-        for lm in re.finditer(r'^(\S+)\s*=\s*"([^"]+):([^":]+)(?::([^"]+))?"', m.group(1), re.MULTILINE):
+        for lm in _CATALOG_LIB_SHORT_DECL_RE.finditer(m.group(1)):
             alias = lm.group(1)
             if alias not in libraries:
                 gid = lm.group(2)
@@ -13165,12 +13165,11 @@ def _validate_alias_name(alias: str, section: str) -> List[Dict[str, str]]:
     return violations
 
 
-# Copies of the declaration patterns in _parse_toml_catalog. Do not retune them
-# so a shorthand capture becomes the version — library shorthand's optional
-# group does not hold it (see _replace_library_shorthand_version).
+# Keep declaration matching consistent with _parse_toml_catalog. Library
+# shorthand shares the same pattern so its first two colons delimit the GA.
 _CATALOG_TABLE_DECL_RE = re.compile(r"^(\S+)\s*=\s*\{([^}]+)\}", re.MULTILINE)
 _CATALOG_LIB_SHORT_DECL_RE = re.compile(
-    r'^(\S+)\s*=\s*"([^"]+):([^":]+)(?::([^"]+))?"',
+    r'^(\S+)\s*=\s*"([^":]+):([^":]+)(?::([^"]+))?"',
     re.MULTILINE,
 )
 _CATALOG_PLUGIN_SHORT_DECL_RE = re.compile(
@@ -13215,11 +13214,8 @@ def _replace_table_version(declaration, match, version):
 def _replace_library_shorthand_version(declaration, match, version):
     """Replace the text after the second colon in the quoted shorthand value.
 
-    Do not read the version from group 3, group 4, or the parsed ``version``
-    field. On ``alias = "g:a:1.0.0"`` those groups are ``1.0.0``, empty, and
-    None — the pin is still there. On ``alias = "g:a"`` group 3 is the
-    artifact id; replacing it would add a pin. Fewer than two colons means
-    versionless: leave the declaration unchanged.
+    Preserve the original coordinate and any trailing comment. With fewer
+    than two colons the declaration is versionless and stays unchanged.
     """
     text = match.group(0)
     open_rel = text.index('"')
@@ -13636,6 +13632,19 @@ def _parse_gradle_deps(content: str, source_file: str) -> List[Dict]:
     """Returns list of dep dicts with keys: groupId, artifactId, version,
     configuration, catalogRef, isPlatform, platformKind."""
     content = _strip_gradle_comments(content)
+    # A constraints block uses the same notation as direct dependencies, but
+    # can influence a transitive selection without adding any direct edge.
+    # Exclude whole blocks, including nested version/because declarations.
+    constraint_tokens = re.compile(r"""["']|\bconstraints\s*\{""")
+    spans = []
+    pos = 0
+    while token := constraint_tokens.search(content, pos):
+        if token[0] in ('"', "'"):
+            pos = _skip_string_literal(content, token.start())
+            continue
+        _, pos = _scan_balanced(content, token.end() - 1)
+        spans.append((token.start(), pos))
+    content = _excise_spans(content, spans)
     deps = []
     config_pattern = _GRADLE_CONFIGURATION_PATTERN
 
@@ -13662,12 +13671,13 @@ def _parse_gradle_deps(content: str, source_file: str) -> List[Dict]:
             "platformKind": platform_kind,
         })
 
-    # Catalog accessor: implementation(libs.foo.bar) or
+    # Catalog accessor: implementation(libs.foo.bar), implementation libs.foo.bar or
     # implementation(platform(libs.foo.bar)) / enforcedPlatform(libs...) (#286).
     catalog_re = re.compile(
-        rf'\b({config_pattern})\s*\(\s*'
+        rf'\b({config_pattern})(?:\s*\(\s*|\s+)'
         rf'(?:(enforcedPlatform|platform)\s*\(\s*)?'
-        rf'([a-zA-Z_][a-zA-Z0-9_]*)\.([a-zA-Z0-9.]+)\s*\)',
+        r'([a-zA-Z_][a-zA-Z0-9_]*)\.([a-zA-Z0-9.]+)(?=\s*(?:[);}]|$))',
+        re.MULTILINE,
     )
     for m in catalog_re.finditer(content):
         platform_kind = m.group(2)
@@ -13788,11 +13798,14 @@ def _parse_settings_catalogs(content: str) -> List[Dict]:
     """Extract version catalog descriptors from settings.gradle[.kts]. Returns [{name, tomlPath}]."""
     results = []
     # versionCatalogs { libs { from(files("gradle/libs.versions.toml")) } }
-    vc_re = re.compile(r'\bversionCatalogs\s*\{([\s\S]*?)\}(?=\s*\}|\s*$)', re.DOTALL)
-    for vc_m in vc_re.finditer(content):
-        block = vc_m.group(1)
+    pos = 0
+    while True:
+        catalogs = _find_block(content, "versionCatalogs", pos)
+        if not catalogs:
+            break
+        block, _, pos = catalogs
         # Groovy DSL: name { from(files("path")) }
-        entry_re = re.compile(r'(\w+)\s*\{[^}]*from\s*\(\s*files?\s*\(\s*"([^"]+)"\s*\)', re.DOTALL)
+        entry_re = re.compile(r'(\w+)\s*\{[^}]*from\s*\(\s*files?\s*\(\s*["\']([^"\']+)["\']\s*\)', re.DOTALL)
         for m in entry_re.finditer(block):
             results.append({"name": m.group(1), "tomlPath": m.group(2)})
         # Kotlin DSL: create("name") { from(files("path")) }. The `create(` literal
@@ -15951,6 +15964,7 @@ def _dedupe_gradle_resolved_deps(deps: List[Dict]) -> List[Dict]:
 
 _INIT_MODULE = "===MAVEN_MCP_MODULE==="
 _INIT_MODULE_END = "===MAVEN_MCP_MODULE_END==="
+_INIT_BUILD_FILE = "===MAVEN_MCP_BUILD_FILE==="
 _INIT_CONFIG = "===MAVEN_MCP_CONFIG==="
 _INIT_CONFIG_INPUT = "===MAVEN_MCP_CONFIG_INPUT==="
 _INIT_CONFIG_ERROR = "===MAVEN_MCP_CONFIG_ERROR==="
@@ -16039,6 +16053,12 @@ gradle.projectsEvaluated {
         // Gradle 9 rejects resolving another project's configurations unless the
         // project's mutable state is locked, so run the dump inside its lock.
         p.owner.applyToMutableState { pp ->
+        // Settings can remap projectDir and buildFileName independently.
+        // Keep paths relative and encode the file as one JSON string per line.
+        def rootPath = pp.rootDir.toPath()
+        def buildPath = pp.buildFile.toPath()
+        def relative = buildPath.startsWith(rootPath) ? rootPath.relativize(buildPath).toString() : ""
+        println("===MAVEN_MCP_BUILD_FILE=== " + groovy.json.JsonOutput.toJson(relative))
         def selected = []
         pp.configurations.each { cfg ->
             if (cfg.canBeResolved && isProductionRuntime(cfg.name)) {
@@ -16061,7 +16081,7 @@ gradle.projectsEvaluated {
                     println("===MAVEN_MCP_CONFIG_INPUT=== " + input.name)
                 }
                 root.dependencies.each { dep ->
-                    if (dep instanceof ResolvedDependencyResult) {
+                    if (dep instanceof ResolvedDependencyResult && !dep.isConstraint()) {
                         def id = dep.selected.id
                         if (id instanceof ModuleComponentIdentifier) {
                             println(id.group + ":" + id.module + ":" + id.version)
@@ -16086,7 +16106,7 @@ gradle.projectsEvaluated {
         def bscfg = rp.buildscript.configurations.findByName("classpath")
         if (bscfg != null && bscfg.canBeResolved) {
             bscfg.incoming.resolutionResult.root.dependencies.each { dep ->
-                if (dep instanceof ResolvedDependencyResult) {
+                if (dep instanceof ResolvedDependencyResult && !dep.isConstraint()) {
                     def id = dep.selected.id
                     if (id instanceof ModuleComponentIdentifier) {
                         println(id.group + ":" + id.module + ":" + id.version)
@@ -16114,13 +16134,15 @@ def _parse_single_invocation_gradle_output(
     stdout: str,
     *,
     configuration_inputs: Optional[Dict[Tuple[str, str], Set[str]]] = None,
+    build_files: Optional[Dict[str, str]] = None,
 ) -> Tuple[Dict[str, Dict[str, List[Tuple[str, str, str]]]], List[str], List[Tuple[str, str, str]], Optional[str]]:
     """Parse the init-script dump (#401) into
     ``{module: {configuration: [(group, artifact, version), ...]}}``, a list of
     per-configuration resolution-error strings, the buildEnvironment classpath
     GAVs, and an optional buildEnvironment error string. When supplied,
     configuration_inputs receives each finished module's configuration
-    hierarchy for declaration matching.
+    hierarchy and build_files receives its actual build script path for
+    declaration matching. An empty path disables the conventional fallback.
 
     A module is committed only when ``===MAVEN_MCP_MODULE_END===`` is seen, and
     buildenv GAVs only on ``===MAVEN_MCP_BUILDENV_END===``. A crash that leaves
@@ -16139,6 +16161,7 @@ def _parse_single_invocation_gradle_output(
     # stay in this order: MODULE_END does not start with the module marker,
     # and the error/end markers do not start with the start markers.
     pending_module: Optional[str] = None
+    pending_file: Optional[str] = None
     pending_configs: Dict[str, List[Tuple[str, str, str]]] = {}
     pending_inputs: Dict[str, Set[str]] = {}
     current_config: Optional[str] = None
@@ -16147,13 +16170,23 @@ def _parse_single_invocation_gradle_output(
     for line in stdout.splitlines():
         if line.startswith(_INIT_MODULE):
             pending_module = line[len(_INIT_MODULE):].strip()
+            pending_file = None
             pending_configs = {}
             pending_inputs = {}
             current_config = None
             continue
+        if line.startswith(_INIT_BUILD_FILE) and pending_module is not None:
+            try:
+                path = json.loads(line[len(_INIT_BUILD_FILE):])
+                pending_file = path if isinstance(path, str) else ""
+            except (ValueError, RecursionError):
+                pending_file = ""
+            continue
         if line.startswith(_INIT_MODULE_END):
             if pending_module is not None:
                 modules[pending_module] = pending_configs
+                if build_files is not None and pending_file is not None:
+                    build_files[pending_module] = pending_file
                 if configuration_inputs is not None:
                     for name in pending_configs:
                         configuration_inputs[(pending_module, name)] = pending_inputs.get(name, set())
@@ -16229,8 +16262,9 @@ def _gradle_resolve_dependencies(project_root: str) -> Dict:
         stdout = _stdout
 
     inputs: Dict[Tuple[str, str], Set[str]] = {}
+    build_files: Dict[str, str] = {}
     modules, config_errors, buildenv_gavs, buildenv_error = _parse_single_invocation_gradle_output(
-        stdout, configuration_inputs=inputs,
+        stdout, configuration_inputs=inputs, build_files=build_files,
     )
     errors.extend(config_errors)
 
@@ -16305,6 +16339,7 @@ def _gradle_resolve_dependencies(project_root: str) -> Dict:
         "notes": notes,
         "errors": errors,
         "productionCount": production_count,
+        "buildFiles": build_files,
     }
     # Returned prefix only: a finished module produced a production runtime
     # dependency, and the invocation still failed. Omit the key otherwise.
@@ -16313,7 +16348,9 @@ def _gradle_resolve_dependencies(project_root: str) -> Dict:
     return result
 
 
-def _collect_gradle_provenance(project_root: str) -> Dict:
+def _collect_gradle_provenance(
+    project_root: str, *, build_files: Optional[Dict[str, str]] = None,
+) -> Dict:
     """Collect catalog/source provenance from Gradle build files (no resolution)."""
     dependencies: List[Dict] = []
     dead_repo_hints: List[Dict] = []
@@ -16327,19 +16364,16 @@ def _collect_gradle_provenance(project_root: str) -> Dict:
             dead_repo_hints.extend(_detect_dead_repo_hints(settings_result["content"], f, None))
             break
 
-    if settings_result:
-        descriptors = _parse_settings_catalogs(settings_result["content"])
-        if not descriptors:
-            default_toml = os.path.join(project_root, "gradle", "libs.versions.toml")
-            if os.path.exists(default_toml):
-                descriptors = [{"name": "libs", "tomlPath": "gradle/libs.versions.toml"}]
-    else:
-        default_toml = os.path.join(project_root, "gradle", "libs.versions.toml")
-        descriptors = (
-            [{"name": "libs", "tomlPath": "gradle/libs.versions.toml"}]
-            if os.path.exists(default_toml)
-            else []
-        )
+    settings = _strip_gradle_comments(settings_result["content"]) if settings_result else ""
+    descriptors = _parse_settings_catalogs(settings)
+    # Additional catalogs do not suppress Gradle's automatic import. A build
+    # may also rename that extension or explicitly bind its name to a file.
+    rename = re.search(
+        r"""\bdefaultLibrariesExtensionName\s*(?:=|\.set\s*\()\s*["'](\w+)["']""", settings,
+    )
+    default_name = rename[1] if rename else "libs"
+    if not any(desc["name"] == default_name for desc in descriptors):
+        descriptors.append({"name": default_name, "tomlPath": _DEFAULT_CATALOG_PATH})
 
     catalogs: Dict[str, Dict] = {}
     for desc in descriptors:
@@ -16368,10 +16402,7 @@ def _collect_gradle_provenance(project_root: str) -> Dict:
                 "usages": [],
             }
             dependencies.append(dep)
-            catalog_entry_map[f"{catalog_name}.lib.{alias}"] = dep
-            dashed = alias.replace(".", "-")
-            if dashed != alias:
-                catalog_entry_map[f"{catalog_name}.lib.{dashed}"] = dep
+            catalog_entry_map[f"{catalog_name}.lib.{_catalog_normalize_accessor_key(alias)}"] = dep
         for alias, entry in parsed["plugins"].items():
             plugin_id = entry["id"]
             dep = {
@@ -16387,10 +16418,7 @@ def _collect_gradle_provenance(project_root: str) -> Dict:
                 "usages": [],
             }
             dependencies.append(dep)
-            catalog_entry_map[f"{catalog_name}.plugin.{alias}"] = dep
-            dashed = alias.replace(".", "-")
-            if dashed != alias:
-                catalog_entry_map[f"{catalog_name}.plugin.{dashed}"] = dep
+            catalog_entry_map[f"{catalog_name}.plugin.{_catalog_normalize_accessor_key(alias)}"] = dep
 
     def _parse_catalog_ref(ref: str):
         dot_idx = ref.find(".")
@@ -16407,9 +16435,7 @@ def _collect_gradle_provenance(project_root: str) -> Dict:
                 catalog_name, alias = parsed
                 if catalog_name not in catalogs:
                     continue
-                dashed_alias = alias.replace(".", "-")
-                entry = catalog_entry_map.get(f"{catalog_name}.lib.{alias}") or \
-                        catalog_entry_map.get(f"{catalog_name}.lib.{dashed_alias}")
+                entry = catalog_entry_map.get(f"{catalog_name}.lib.{alias}")
                 if entry:
                     # The wrapper belongs to this accessor use. Other modules
                     # can reference the same alias as an ordinary library.
@@ -16444,9 +16470,7 @@ def _collect_gradle_provenance(project_root: str) -> Dict:
                 if not alias_path.startswith(plugins_prefix):
                     continue
                 plugin_alias = alias_path[len(plugins_prefix) :]
-                dashed = plugin_alias.replace(".", "-")
-                entry = catalog_entry_map.get(f"{catalog_name}.plugin.{plugin_alias}") or \
-                        catalog_entry_map.get(f"{catalog_name}.plugin.{dashed}")
+                entry = catalog_entry_map.get(f"{catalog_name}.plugin.{plugin_alias}")
                 if entry:
                     entry["usages"].append({"module": module, "configuration": "plugin-dsl"})
             elif decl["pluginId"] and decl["pluginId"] != "(unresolved)":
@@ -16472,32 +16496,36 @@ def _collect_gradle_provenance(project_root: str) -> Dict:
                 "usages": [{"module": None, "configuration": "classpath"}],
             })
 
-    modules = _parse_settings_modules(_strip_gradle_comments(settings_result["content"])) if settings_result else []
-    for module_path in dict.fromkeys(":" + name.lstrip(":") for name in modules if name.strip(":")):
-        dir_path = _module_path_to_dir(project_root, module_path)
-        for build_file in GRADLE_BUILD_FILES:
-            path = os.path.join(dir_path, build_file)
-            if not os.path.exists(path):
+    root = os.path.realpath(project_root)
+    build_files = build_files or {}
+    modules = [":" + name.lstrip(":") for name in _parse_settings_modules(settings) if name.strip(":")]
+    for module_path in dict.fromkeys([*modules, *build_files, ":"]):
+        module = None if module_path == ":" else module_path
+        if module_path in build_files:
+            # A missing or unreadable remapped script cannot be replaced by
+            # a similarly named module's build file at the conventional path.
+            paths = [build_files[module_path]]
+        else:
+            directory = _module_path_to_dir("", module_path)
+            paths = [os.path.join(directory, name) for name in GRADLE_BUILD_FILES]
+        for relative in paths:
+            if os.path.isabs(relative) or not relative.endswith((".gradle", ".gradle.kts")):
                 continue
-            with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                content = fh.read()
-            rel_file = os.path.relpath(path, project_root).replace(os.sep, "/")
-            process_build_file_deps(content, rel_file, module_path)
-            process_plugins_block(content, rel_file, module_path, False)
-            dead_repo_hints.extend(_detect_dead_repo_hints(content, build_file, module_path))
+            try:
+                path = os.path.realpath(os.path.join(root, relative))
+                if os.path.commonpath([root, path]) != root or not os.path.isfile(path):
+                    continue
+                with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                    content = fh.read()
+            except (OSError, ValueError):
+                continue
+            rel_file = os.path.relpath(path, root).replace(os.sep, "/")
+            process_build_file_deps(content, rel_file, module)
+            process_plugins_block(content, rel_file, module, False)
+            if module is None:
+                process_buildscript_classpath(content, rel_file)
+            dead_repo_hints.extend(_detect_dead_repo_hints(content, os.path.basename(path), module))
             break
-
-    for build_file in GRADLE_BUILD_FILES:
-        path = os.path.join(project_root, build_file)
-        if not os.path.exists(path):
-            continue
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            content = fh.read()
-        process_build_file_deps(content, build_file, None)
-        process_plugins_block(content, build_file, None, False)
-        process_buildscript_classpath(content, build_file)
-        dead_repo_hints.extend(_detect_dead_repo_hints(content, build_file, None))
-        break
 
     if settings_result:
         process_plugins_block(settings_result["content"], settings_result["file"], None, True)
@@ -16714,7 +16742,7 @@ def scan_project(project_root: str, *, ctx: Optional["ResolutionContext"] = None
         # A failed or empty production resolve still returns catalog provenance
         # so version lookup can run. Missing gradlew already raised above.
         # resolvedBy is "gradle" only when Gradle produced production runtime rows.
-        provenance = _collect_gradle_provenance(project_root)
+        provenance = _collect_gradle_provenance(project_root, build_files=resolved.get("buildFiles"))
         dependencies = _merge_gradle_with_provenance(
             resolved["dependencies"], provenance["dependencies"]
         )
