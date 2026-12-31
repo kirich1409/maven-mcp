@@ -49,6 +49,8 @@ scan.
 
 **Coverage**. Check each row's `capabilityUnavailable` before reporting no findings. A malformed or mismatched OSV batch leaves all its coordinates unverified. Report those coordinates separately and keep findings from successful batches. A `truncated` row may have additional advisories. Keep IDs and malicious flags when `detailsUnavailable` reports a cap, deadline or provider failure. Only say that no fix was reported when the advisory details were actually retrieved.
 
+Repository discovery, advisory lookups and optional candidate verification share a 30-second budget. If verification reaches the deadline, report the findings for the original pin and identify the candidate as unverified.
+
 **Disclaimer (always mention once):** OSV does not cover shaded/uber JARs — a dependency
 bundled inside a fat JAR may carry CVEs this check will not surface.
 

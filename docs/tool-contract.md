@@ -192,7 +192,9 @@ A Gradle plugin marker such as `org.jetbrains.kotlin.jvm:org.jetbrains.kotlin.jv
 
 OSV must return exactly one result per input. Both `{}` and `{"vulns":[]}` are complete empty results. A malformed, short or oversized response sets `capabilityUnavailable: "invalid_response"` on the entire affected batch. Other batches keep their answers in input order. `offline` and `unreachable` indicate missing provider access. A row with `truncated` retains first-page findings but may have more. The top-level capability reports the first affected row. Check each row separately.
 
-Every OSV batch and advisory fetch shares the caller's deadline when one is set. Unsent rows have `capabilityUnavailable: "deadline"`. If OSV returned an ID but the server could not fetch its details, the finding keeps that ID and its malicious flag. Its `detailsUnavailable` explains the gap.
+Each call to `get_dependency_vulnerabilities`, `audit_project_dependencies`, `get_vulnerability_paths` or `compare_upgrade_closure` has one 30-second network budget. Maven parent discovery, POM reads, repository probes, retries, OSV batches, advisory details and optional verification or license checks draw from that same budget. A Gradle wrapper runs under its own timeout before enrichment starts.
+
+Unsent rows have `capabilityUnavailable: "deadline"`. If OSV returned an ID but the server could not fetch its details, the finding keeps that ID and its malicious flag. Its `detailsUnavailable` explains the gap.
 
 | Value | Meaning |
 | --- | --- |

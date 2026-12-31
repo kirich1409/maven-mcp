@@ -466,7 +466,7 @@ class PomGraphTest(unittest.TestCase):
     def test_tc11_upgrade_closure_source(self):
         calls = []
 
-        def fetch(group_id, artifact_id, version, ctx):
+        def fetch(group_id, artifact_id, version, ctx, *, deadline=None, node_limit=None):
             calls.append(version)
             return {
                 "ok": True,

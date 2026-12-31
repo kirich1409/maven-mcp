@@ -63,7 +63,7 @@ def _args(upgrade, **extra):
     return payload
 
 
-def _clean_osv(deps):
+def _clean_osv(deps, deadline=None):
     return [
         {
             "groupId": dep["groupId"],
@@ -91,7 +91,7 @@ def _spy_map(calls):
 
 class DepsdevClosureTest(unittest.TestCase):
     def test_not_ok_is_unknown_and_skips_osv(self):
-        def fetch(_group_id, _artifact_id, _version, _ctx=None):
+        def fetch(_group_id, _artifact_id, _version, _ctx=None, *, deadline=None, node_limit=None):
             return {
                 "ok": False,
                 "error": "deps.dev returned HTTP 404",
@@ -116,7 +116,7 @@ class DepsdevClosureTest(unittest.TestCase):
         self.assertNotIn("capabilityUnavailable", out)
 
     def test_capability_unavailable_is_unknown_with_empty_buckets(self):
-        def fetch(_group_id, _artifact_id, _version, _ctx=None):
+        def fetch(_group_id, _artifact_id, _version, _ctx=None, *, deadline=None, node_limit=None):
             return {
                 "ok": False,
                 "error": "deps.dev unavailable (offline/closed mode)",
@@ -139,7 +139,7 @@ class DepsdevClosureTest(unittest.TestCase):
         self.assertNotIn("user:pass", out["error"])
 
     def test_fetch_exception_does_not_leak_exception_text(self):
-        def fetch(_group_id, _artifact_id, _version, _ctx=None):
+        def fetch(_group_id, _artifact_id, _version, _ctx=None, *, deadline=None, node_limit=None):
             raise RuntimeError("user:pass@repo.example/secret")
 
         with unittest.mock.patch.object(server, "resolve_pom_graph", fetch), \
@@ -163,7 +163,7 @@ class DepsdevClosureTest(unittest.TestCase):
         )
         for extra in cases:
             with self.subTest(extra=extra):
-                def fetch(_group_id, _artifact_id, version, _ctx=None, _extra=extra):
+                def fetch(_group_id, _artifact_id, version, _ctx=None, _extra=extra, *, deadline=None, node_limit=None):
                     nodes = [_node(_group_id, _artifact_id, version, "SELF")]
                     edges = []
                     if version == "4.12.0":
@@ -188,13 +188,13 @@ class DepsdevClosureTest(unittest.TestCase):
     def test_targets_are_osv_queried_when_closure_is_unchanged(self):
         captured = []
 
-        def fetch(group_id, artifact_id, version, ctx=None):
+        def fetch(group_id, artifact_id, version, ctx=None, *, deadline=None, node_limit=None):
             return _graph([
                 _node(group_id, artifact_id, version, "SELF"),
                 _node("com.example", "stable", "1.2.3"),
             ], [_edge(0, 1)])
 
-        def osv(deps):
+        def osv(deps, deadline=None):
             captured.extend(deps)
             return _clean_osv(deps)
 
@@ -219,7 +219,7 @@ class DepsdevClosureTest(unittest.TestCase):
     def test_one_license_gav_skips_map_parallel_and_graphs_use_deadline(self):
         calls = []
 
-        def fetch(group_id, artifact_id, version, ctx=None):
+        def fetch(group_id, artifact_id, version, ctx=None, *, deadline=None, node_limit=None):
             nodes = [_node(group_id, artifact_id, version, "SELF")]
             edges = []
             if version == "4.12.0":
@@ -254,7 +254,7 @@ class DepsdevClosureTest(unittest.TestCase):
     def test_two_license_gavs_use_deadline(self):
         calls = []
 
-        def fetch(group_id, artifact_id, version, ctx=None):
+        def fetch(group_id, artifact_id, version, ctx=None, *, deadline=None, node_limit=None):
             if version == "4.9.3":
                 return _graph([
                     _node(group_id, artifact_id, version, "SELF"),
@@ -281,7 +281,7 @@ class DepsdevClosureTest(unittest.TestCase):
         self.assertEqual(disappeared["old"], "Apache-2.0")
 
     def test_osv_http_500_is_unreachable_not_clean(self):
-        def fetch(group_id, artifact_id, version, ctx=None):
+        def fetch(group_id, artifact_id, version, ctx=None, *, deadline=None, node_limit=None):
             return _root_only(group_id, artifact_id, version)
 
         with unittest.mock.patch.object(server, "resolve_pom_graph", fetch), \
@@ -369,7 +369,7 @@ class DepsdevClosureTest(unittest.TestCase):
                 osv.assert_not_called()
 
     def test_node_error_license_is_review_and_partial(self):
-        def fetch(group_id, artifact_id, version, ctx=None):
+        def fetch(group_id, artifact_id, version, ctx=None, *, deadline=None, node_limit=None):
             nodes = [_node(group_id, artifact_id, version, "SELF", licenses=["MIT"])]
             if version == "4.12.0":
                 nodes.append(_node(
@@ -392,7 +392,7 @@ class DepsdevClosureTest(unittest.TestCase):
         self.assertEqual(extra[0]["verdict"], "review")
 
     def test_license_404_is_a_review_verdict_not_unreachable(self):
-        def fetch(group_id, artifact_id, version, ctx=None):
+        def fetch(group_id, artifact_id, version, ctx=None, *, deadline=None, node_limit=None):
             nodes = [_node(group_id, artifact_id, version, "SELF", licenses=["MIT"])]
             if version == "4.12.0":
                 nodes.append(_node(
@@ -412,7 +412,7 @@ class DepsdevClosureTest(unittest.TestCase):
         self.assertNotEqual(out.get("capabilityUnavailable"), "unreachable")
 
     def test_license_cap_is_review_and_partial(self):
-        def fetch(group_id, artifact_id, version, ctx=None):
+        def fetch(group_id, artifact_id, version, ctx=None, *, deadline=None, node_limit=None):
             nodes = [_node(group_id, artifact_id, version, "SELF")]
             if version == "4.12.0":
                 extra_count = server.MAX_UPGRADE_LICENSE_NODES + 1
