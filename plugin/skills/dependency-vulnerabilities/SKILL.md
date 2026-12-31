@@ -29,6 +29,8 @@ scan.
    Keep each marker's original coordinates in the report. Show the actual
    `resolvedImplementation` beside it. With `implementationStatus: "unknown"`, the
    plugin was skipped. Never treat its empty list as evidence of no advisories.
+   A truncated or mismatched marker POM and an optional dependency alone leave
+   the implementation unknown. Never infer it from the plugin name.
 
 3. Present per-dependency findings: `id`, `severity`, `summary`, `fixedVersion`. Sort
    CRITICAL → HIGH → MEDIUM → LOW → unknown. Link advisories as

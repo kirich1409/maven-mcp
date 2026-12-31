@@ -277,7 +277,7 @@ Validates a set of versions against known compatibility matrices and returns `{c
 
 ## Gradle plugin markers (#290, #51)
 
-`resolve_plugin_marker_implementation` reads the POM for `{pluginId}:{pluginId}.gradle.plugin` through the plugin repository scope. Require one concrete direct implementation GAV after local interpolation. Ignore build, profile and dependency management entries. A missing, ambiguous or unreadable marker has `implementationStatus: "unknown"`. Preserve the marker's identity, version listings and provenance. Never query OSV for the marker itself or guess a GitHub repository from an unresolved plugin ID.
+`resolve_plugin_marker_implementation` reads the POM for `{pluginId}:{pluginId}.gradle.plugin` through the plugin repository scope. Use `_published_pom_sections` to validate the complete project and its own declared coordinate. Read one direct, non-optional compile or runtime dependency with a concrete GAV after local interpolation. Ignore quoted examples, build, profile and dependency management entries. A missing, ambiguous or unreadable marker has `implementationStatus: "unknown"`. Preserve the marker's identity, version listings and provenance. Never query OSV for the marker itself or guess a GitHub repository from an unresolved plugin ID.
 
 Direct OSV checks and audits share `_query_osv_dependencies`. Resolve distinct marker pins, submit only ordinary libraries and resolved implementations, then restore the caller's row order. A resolution failure sets `capabilityUnavailable: "plugin_marker_unresolved"` or `"deadline"`. Keep these rows in filtered audits. Marker health uses its requested pin or newest bare stable marker. Read SCM, license, GitHub and Scorecard signals from the implementation.
 
