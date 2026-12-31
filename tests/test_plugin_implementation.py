@@ -44,6 +44,7 @@ def _clean(deps, deadline=None):
 
 
 PIN = _marker("example.plugin")
+PIN_GAV = (PIN["groupId"], PIN["artifactId"], PIN["version"])
 OLD = _gav("old.group", "plugin", "7")
 NEW = _gav("new.group", "runtime", "9")
 LIB = _gav("other", "lib", "1")
@@ -56,6 +57,78 @@ def _marker_pom(group, artifact, version, ctx, **kwargs):
 
 
 class PluginMarkerTest(unittest.TestCase):
+    def test_published_marker_checks_its_own_fields_and_resolves_direct_properties(self):
+        extra = (
+            "<parent><groupId>other</groupId><artifactId>base</artifactId><version>5</version></parent>"
+            "<groupId> example.plugin </groupId><artifactId>${project.groupId}.gradle.plugin</artifactId>"
+            "<version>${revision}</version>"
+            "<properties><revision>1</revision><required>false</required><impl>9</impl></properties>"
+            "<description><![CDATA[<dependencies>" + _dependency(OLD) + "</dependencies>]]></description>"
+            "<!-- <version>100</version> --><scm><url>https://github.com/example/plugin</url></scm>"
+        )
+        dep = {**NEW, "version": "${impl}", "optional": "${required}", "scope": "runtime"}
+        pom = '\ufeff<?xml version="1.0"?>\n' + _pom(dep, extra=extra).replace(
+            "<project>", '<project xmlns="http://maven.apache.org/POM/4.0.0">',
+        )
+        sections = server._published_pom_sections(pom, *PIN_GAV)
+        self.assertEqual(sections["scm"], "<url>https://github.com/example/plugin</url>")
+        self.assertEqual(sections["dependencies"], _dependency(dep))
+        with patch.object(server, "fetch_pom", return_value=pom):
+            self.assertEqual(server.resolve_plugin_marker_implementation(*PIN_GAV, empty_ctx()), NEW)
+
+    def test_bad_marker_evidence_is_never_an_osv_query(self):
+        decl = _dependency(NEW)
+        deps = "<dependencies>" + decl + "</dependencies>"
+        for pom in (
+            "<project>" + deps,
+            "<project>" + deps + "</project/>",
+            "<project>" + deps + "<build></project>",
+            _pom(NEW) + "<other/>",
+            "<html>" + _pom(NEW) + "</html>",
+            "<project><description><![CDATA[" + deps + "]]></description></project>",
+            "<project><description>" + deps + "</description></project>",
+            _pom(NEW, extra="<groupId>other</groupId>"),
+            _pom(NEW, extra="<artifactId>other</artifactId>"),
+            _pom(NEW, extra="<version>2</version>"),
+            _pom(NEW, extra="<version>${rev}</version><properties><rev>2</rev></properties>"),
+            _pom(NEW, extra="<version>${unknown}</version>"),
+            _pom(NEW, extra="<version>2</version><version>1</version>"),
+            _pom({**NEW, "optional": "true"}),
+            _pom({**NEW, "optional": "${unknown}"}),
+            _pom({**NEW, "optional": "<![CDATA[true]]>"}),
+            _pom({**NEW, "optional": "${opt}"}, extra="<properties><opt>true</opt></properties>"),
+            _pom(NEW).replace("<version>9", "<version>1</version><version>9"),
+            _pom(NEW).replace("<groupId>new.group</groupId>", "<exclusions><exclusion>"
+                              "<groupId>nested</groupId></exclusion></exclusions>"),
+        ):
+            with self.subTest(pom=pom), patch.object(server, "fetch_pom", return_value=pom), \
+                    patch.object(server, "query_osv_batch", side_effect=_clean) as osv:
+                out = _checked("get_dependency_vulnerabilities", dependencies=[PIN], verifySafeUpgrade=True)
+                osv.assert_not_called()
+                row = out["results"][0]
+                self.assertEqual(row["implementationStatus"], "unknown")
+                self.assertEqual(row["capabilityUnavailable"], "plugin_marker_unresolved")
+                self.assertNotIn("resolvedImplementation", row)
+                self.assertNotIn("safeUpgrade", row)
+                self.assertTrue(out["partial"])
+
+    def test_wrong_document_cannot_supply_health_or_closure_evidence(self):
+        pom = _pom(NEW, extra="<artifactId>unrelated</artifactId>")
+        with patch.object(server, "fetch_pom", return_value=pom), \
+                patch.object(server, "fetch_metadata", return_value={"versions": ["1", "2"]}), \
+                patch.object(server, "fetch_depsdev_scorecard") as scorecard, \
+                patch.object(server, "resolve_pom_graph") as graph, \
+                patch.object(server, "query_osv_batch") as osv:
+            health = _checked("get_dependency_health", dependencies=[PIN])["results"][0]
+            preview = _checked("compare_upgrade_closure", upgrades=[_upgrade(PIN)])
+        scorecard.assert_not_called()
+        graph.assert_not_called()
+        osv.assert_not_called()
+        self.assertEqual(health["latestVersion"], "2")
+        self.assertEqual(health["implementationStatus"], "unknown")
+        self.assertEqual(preview["advisory"], "unknown")
+        self.assertTrue(preview["partial"])
+
     def test_only_direct_concrete_implementation_dependency_counts(self):
         ignored = f"<dependencies>{_dependency(OLD)}</dependencies>"
         extra = (

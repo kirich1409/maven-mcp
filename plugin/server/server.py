@@ -10777,16 +10777,25 @@ def resolve_plugin_marker_implementation(
         return None
     if not pom:
         return None
-    xml = _pom_dependency_xml(pom)
-    props = _parse_pom_properties(xml)
-    props.update(_pom_project_property_defaults(xml, version))
-    deps = _parse_direct_pom_dependencies(xml, props)
-    if len(deps) != 1 or len(re.findall(r"<dependency\b", xml)) != 1:
+    sections = _published_pom_sections(pom, group_id, artifact_id, version)
+    if sections is None:
         return None
-    dep = deps[0]
-    group, artifact, pin = dep["groupId"], dep["artifactId"], dep.get("version")
+    deps = _maven_children(sections.get("dependencies", ""))
+    if len(deps) != 1 or deps[0][0] != "dependency":
+        return None
+    children = _maven_children(deps[0][1])
+    fields = dict(children)
+    if len(fields) != len(children):
+        return None
+    props = _published_pom_properties(sections, group_id, artifact_id, version)
+
+    def field(name: str, default: str = "") -> str:
+        return _interpolate_pom_props(fields.get(name, default).strip(), props) or ""
+
+    group, artifact, pin = field("groupId"), field("artifactId"), field("version")
     if (
-        dep.get("skip") or not pin or (dep.get("scope") or "compile") not in _POM_KEPT_SCOPES
+        field("scope", "compile") not in _POM_KEPT_SCOPES
+        or field("optional", "false").lower() != "false"
         or not _UPGRADE_GA_RE.fullmatch(group) or not _UPGRADE_GA_RE.fullmatch(artifact)
         or not _UPGRADE_VERSION_RE.fullmatch(pin) or pin.endswith("+")
         or pin.upper() in ("LATEST", "RELEASE")
@@ -13828,15 +13837,25 @@ _MAVEN_TAG = re.compile(
 )
 
 
-def _maven_children(xml: str) -> List[Tuple[str, str]]:
-    """Return immediate (element name, inner text/XML) pairs in file order."""
+def _maven_children(xml: str, *, complete: bool = False) -> List[Tuple[str, str]]:
+    """Return immediate children. A complete document cannot have stray markup."""
     children: List[Tuple[str, str]] = []
     stack: List[Tuple[str, int]] = []
+    end = 0
     for tag in _MAVEN_TAG.finditer(xml):
+        if complete:
+            gap = xml[end:tag.start()]
+            if "<" in gap or (len(stack) <= 1 and gap.strip()):
+                return []
+            end = tag.end()
         closing, name = tag.groups()
         if closing:
+            if complete and tag[0][2:-1].strip() != name:
+                return []
             if not stack or stack[-1][0] != name:
                 # Do not let an unbalanced nested block escape into its parent.
+                if complete:
+                    return []
                 break
             _, start = stack.pop()
             if not stack:
@@ -13846,13 +13865,58 @@ def _maven_children(xml: str) -> List[Tuple[str, str]]:
                 children.append((name, ""))
         else:
             stack.append((name, tag.end()))
+    if complete and (stack or xml[end:].strip()):
+        return []
     return children
+
+
+def _maven_element_xml(content: str) -> str:
+    """Keep declarations separate from comments, instructions and CDATA examples."""
+    def literal(match: re.Match) -> str:
+        # CDATA can contain a literal value or markup quoted as an example.
+        text = match[1] or ""
+        return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    return re.sub(r"<!--.*?-->|<!\[CDATA\[(.*?)\]\]>|<\?.*?\?>", literal, content, flags=re.DOTALL)
+
+
+def _published_pom_properties(
+    sections: Dict[str, str], group_id: str, artifact_id: str, version: str,
+) -> Dict[str, str]:
+    props = {k: v.strip() for k, v in _maven_children(sections.get("properties", "")) if "<" not in v}
+    for key, expected in (("groupId", group_id), ("artifactId", artifact_id), ("version", version)):
+        value = sections.get(key, expected).strip()
+        for prefix in ("", "project.", "pom."):
+            props[prefix + key] = value
+    return props
+
+
+def _published_pom_sections(
+    pom_xml: str, group_id: str, artifact_id: str, version: str,
+) -> Optional[Dict[str, str]]:
+    """Require one complete project and check its own declared coordinate.
+
+    Unlike local snippets, a repository response supplies evidence about a
+    specific GAV. A dependency's or parent's coordinate cannot stand in for
+    the project's own declaration.
+    """
+    top = _maven_children(_maven_element_xml(pom_xml).lstrip("\ufeff"), complete=True)
+    if len(top) != 1 or top[0][0] != "project":
+        return None
+    children = _maven_children(top[0][1])
+    sections = dict(children)
+    if len(sections) != len(children):
+        return None
+    props = _published_pom_properties(sections, group_id, artifact_id, version)
+    for key, expected in (("groupId", group_id), ("artifactId", artifact_id), ("version", version)):
+        if key in sections and _interpolate_pom_props(sections[key].strip(), props) != expected:
+            return None
+    return sections
 
 
 def _maven_project_sections(content: str) -> Dict[str, str]:
     """Scope a POM to project children, also accepting standalone snippets."""
-    xml = re.sub(r"<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>", "", _strip_xml_comments(content))
-    top = _maven_children(xml)
+    top = _maven_children(_maven_element_xml(content))
     if len(top) == 1 and top[0][0] == "project":
         return dict(_maven_children(top[0][1]))
     sections = dict(top)
