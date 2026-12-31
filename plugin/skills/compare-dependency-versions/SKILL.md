@@ -27,13 +27,13 @@ If `observedAt` is present, report the cached observation time. Use the row time
    `version`, `line`, `distance`, and `stability` when present. An omitted `stability`
    is not stable. `summary` is `total` only.
 
-**A row with `error` was not compared.** Show the coordinate and the error. Do not call it "no upgrade". Say no upgrade only when every row has no `error`, no `repositoryErrors` and empty `candidates`. Do not propose edits in that case.
+**A row with `error` was not compared.** Show the coordinate and the error. Do not call it "no upgrade". Say no upgrade only when every row has no `error`, no `repositoryErrors`, no `relocatedTo` and empty `candidates`. Do not propose edits in that case.
 
 Surface `repositoryErrors` and `warnings`. When one repository failed, limit the comparison to those that answered. Report conflicting `published` tags by `repository`. Use the union of listings already represented in `candidates` for the naming rule. Never turn a `latest` or `release` tag into a recommendation.
 
 Show each candidate’s `source.repository` and any `source.alsoFoundIn`. Report `connectsThrough` separately if it differs. When `connectable: false`, keep the version visible and ask before any build edit. Never add a repository.
 
-Name one version only when `currentLine` is `release` and the candidates contain exactly one newer bare stable of that same major.minor and no other bare stable. Otherwise leave the list for the model to read. When `relocatedTo` is present, call `get_latest_version` for the new coordinate. `use` is that coordinate. Candidates on this row stay the old coordinate's versions.
+Name one version only when `currentLine` is `release` and the candidates contain exactly one newer bare stable of that same major.minor and no other bare stable. Otherwise leave the list for the model to read. When `relocatedTo` is present, skip that naming rule. Keep the candidate list with the old coordinate. Follow `/latest-version` and call `get_latest_version` separately for each target with the same `projectPath`, `line` and `includePrereleases`. Stop on a cycle or an unavailable target. Do not propose adding the old coordinate.
 
 ## Constraints and non-goals
 

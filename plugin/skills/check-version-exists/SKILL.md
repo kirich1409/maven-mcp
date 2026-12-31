@@ -32,7 +32,11 @@ If `observedAt` is present, report the cached observation time. Use the row time
      and `warnings` visible. Mention `connectsThrough` separately. Its listing
      can lag behind the public repository. If `connectable: false`, ask the
      user before editing the build. Never add a repository.
-     If `relocatedTo` is present, tell the user the new coordinates.
+     If `relocatedTo` is present, report that the listing is a relocation stub.
+     Follow the relocation procedure in `/latest-version` with separate
+     `get_latest_version` calls, preserving `projectPath`, `line` and
+     `includePrereleases`. Stop on a cycle or an unavailable target.
+     Never propose adding the old coordinate.
    - `exists: false` means the version was not in the metadata. Do not guess a
      cause. Offer `/latest-version` to check what *is* available, or
      `/search-artifacts` if the artifact name itself may be wrong. Keep those

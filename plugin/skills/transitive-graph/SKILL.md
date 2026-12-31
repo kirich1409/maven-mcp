@@ -29,6 +29,8 @@ Fetch the resolved transitive dependency graph for one Maven GAV from its POM.
      complete. Offline with nothing cached and no usable repository is partial with an
      explicit reason, not a complete empty graph.
 
+Report `relocatedTo` on each affected node. Entries under `relocations[]` can name parent and import POMs outside the graph. Keep the edges as returned. Follow the relocation procedure in `/latest-version` for each target.
+
 ## Constraints and non-goals
 
 - Not for finding version conflicts across a whole project's dependencies — use

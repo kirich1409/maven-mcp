@@ -40,7 +40,7 @@ The user provides `groupId:artifactId`, for example:
    - `allVersionsCount` when useful
    - Show `source.repository` and any `source.alsoFoundIn` for the selected version. `connectsThrough` identifies a declared build route, which can have stale metadata. When `connectable: false`, keep the version visible and ask the user before editing the build. Never add a repository.
    - `repositoryErrors` and `warnings` when present. With failed repositories, qualify any match or missing line as limited to those that answered.
-   - `relocatedTo` when present — call `get_latest_version` again for that coordinate with the same options. Do not propose adding the old coordinate.
+   - `relocatedTo` when present. Follow the relocation procedure below before naming any version.
 
    Example:
 
@@ -50,6 +50,25 @@ The user provides `groupId:artifactId`, for example:
    Latest: 3.1.3 (stable)
    Resolved from: https://repo1.maven.org/maven2 (dependency)
    ```
+
+## Relocation
+
+1. Show the original coordinate and its `relocatedTo`. Its existence, repository,
+   published tags and candidates describe the original stub. Do not propose adding
+   the old coordinate. A target version in the POM may just repeat the original pin.
+2. Follow the chain one hop at a time. Call `get_latest_version` separately with
+   the target `groupId` and `artifactId`. Keep the same `projectPath`, requested
+   `line` and `includePrereleases` at every hop, including their defaults.
+   Never substitute the version copied from the stub for the result of that call.
+3. Keep the coordinates already queried under this policy, starting with the
+   first latest lookup. Before repeating a group and artifact, stop and show the
+   cycle, including a self-reference. If the target is unavailable (`absent`,
+   `unknown`, a tool failure or no eligible version on the requested line),
+   stop and report which check failed. Show `availableLines` if supplied.
+   Leave the version open and ask before switching lines or changing the build.
+4. Only a terminal answer with an eligible version identifies a usable target.
+   Set `use` to that coordinate and apply the usual repository and version checks
+   there. Never transfer an earlier hop's candidates, checks or conclusions.
 
 ## Error handling
 

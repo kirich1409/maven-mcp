@@ -36,6 +36,8 @@ disallow list.
    license metadata is `review`, never a silent `ok` — present it as needing a human look,
    not as clean.
 
+Match each `relocatedTo` to its original node or root. A verdict on the stub says nothing about the target's license. Follow the relocation procedure in `/latest-version` for each target.
+
 ## Known limitations
 
 This is a heuristic policy signal, not legal advice — say so when a violation is reported.

@@ -2034,6 +2034,13 @@ def _aar_url(base: str, group_id: str, artifact_id: str, version: str) -> str:
     return f"{base.rstrip('/')}/{gp}/{artifact_id}/{version}/{artifact_id}-{version}.aar"
 
 
+_GavKey = Tuple[str, str, str]
+
+
+def _gav_tuple(row: Dict[str, Any]) -> _GavKey:
+    return row.get("groupId") or "", row.get("artifactId") or "", row.get("version") or ""
+
+
 class ResolutionContext:
     """Repository policy and declarations for one tool invocation."""
 
@@ -2057,6 +2064,45 @@ class ResolutionContext:
         # Shared wall clock for audits and opt-in fix verification. None
         # leaves the ordinary HTTP_TIMEOUT retry cycle in place.
         self.tool_deadline = tool_deadline
+        # A context belongs to a single tool call. Batch and graph workers
+        # can read the same POM concurrently. Never share facts across GAVs.
+        self._relocations: Dict[_GavKey, Dict[str, str]] = {}
+        self._relocations_lock = threading.Lock()
+
+    def observe_pom(
+        self, group: str, artifact: str, version: str, pom: Optional[str],
+    ) -> Optional[Dict[str, str]]:
+        """Record a relocation without resolving the target or retaining XML."""
+        if not pom or "<relocation" not in pom:
+            return None
+        target = extract_relocation_from_pom(pom, group, artifact, version)
+        if target:
+            with self._relocations_lock:
+                self._relocations.setdefault((group, artifact, version), target)
+        return target
+
+    def attach_relocation(self, row: Dict[str, Any], key: Optional[_GavKey] = None) -> None:
+        """Attach evidence only to the exact original coordinate."""
+        with self._relocations_lock:
+            target = self._relocations.get(key or _gav_tuple(row))
+        if target:
+            row["relocatedTo"] = dict(target)
+
+    def attach_related_relocations(
+        self, result: Dict[str, Any], *, include: Optional[Set[_GavKey]] = None,
+        exclude: Optional[Set[_GavKey]] = None,
+    ) -> None:
+        """Name the source GAV explicitly on graph and aggregate answers."""
+        with self._relocations_lock:
+            matches = [
+                (key, target) for key, target in self._relocations.items()
+                if (include is None or key in include) and (not exclude or key not in exclude)
+            ]
+        if matches:
+            result["relocations"] = [
+                {"groupId": g, "artifactId": a, "version": v, "relocatedTo": dict(target)}
+                for (g, a, v), target in sorted(matches)
+            ]
 
 
 def _repository_context(project_path: str) -> ResolutionContext:
@@ -2767,6 +2813,15 @@ def fetch_pom(
     return None
 
 
+def _read_observed_pom(
+    group_id: str, artifact_id: str, version: str, ctx: ResolutionContext, **kwargs: Any,
+) -> Optional[str]:
+    """Record the POM a tool already reads, before any provider can fail."""
+    pom = fetch_pom(group_id, artifact_id, version, ctx, **kwargs)
+    ctx.observe_pom(group_id, artifact_id, version, pom)
+    return pom
+
+
 def check_relocation(
     group_id: str,
     artifact_id: str,
@@ -2797,7 +2852,7 @@ def check_relocation(
     )
     if pom is None:
         return None
-    return extract_relocation_from_pom(pom, group_id, artifact_id, version)
+    return ctx.observe_pom(group_id, artifact_id, version, pom)
 
 
 # ---------------------------------------------------------------------------
@@ -3375,7 +3430,8 @@ def handle_get_aar_sdk_requirements(args: Dict) -> Any:
         if project_sdk["minSdk"] is not None:
             result["projectMinSdk"] = project_sdk["minSdk"]
 
-        pom = fetch_pom(group_id, artifact_id, version, ctx)
+        pom = _read_observed_pom(group_id, artifact_id, version, ctx)
+        ctx.attach_relocation(result)
         if pom:
             packaging = _pom_packaging(pom)
             if packaging and packaging != "aar":
@@ -3519,7 +3575,7 @@ def _collect_bom_properties(
     """Merge parent POM properties under child (child wins). Parent is fetched
     by GAV — remote BOMs have no local relativePath. ``_pom_reader`` defaults
     to ``fetch_pom``; the POM-graph walk passes ``locate_pom``."""
-    reader = _pom_reader or fetch_pom
+    reader = _pom_reader or _read_observed_pom
     props: Dict[str, str] = {}
     local: Dict[str, str] = {}
     local.update(_pom_project_property_defaults(pom_xml, bom_version))
@@ -3633,7 +3689,7 @@ def expand_bom(
     if _depth > MAX_BOM_DEPTH or key in _seen:
         return []
     _seen.add(key)
-    reader = _pom_reader or fetch_pom
+    reader = _pom_reader or _read_observed_pom
     pom = reader(group_id, artifact_id, version, ctx)
     if not pom:
         return []
@@ -5118,6 +5174,16 @@ def _resolve_pom_graph_impl(
         "error": None,
         "nodeErrors": skipped,
     }
+    # Record only published nodes and the parent/import POMs used for
+    # management. An omitted version must not leak into an aggregate answer.
+    management = {key for key, pom in cache.items() if pom} - {_gav_tuple(node) for node in nodes}
+    for row in public_nodes:
+        key = _gav_tuple(row)
+        if ctx.observe_pom(*key, cache.get(key)):
+            ctx.attach_relocation(row)
+    for key in management:
+        ctx.observe_pom(*key, cache[key])
+    ctx.attach_related_relocations(out, include=management)
     if deadline_hit:
         out["partial"] = True
         out["notes"] = [_tool_deadline_note()]
@@ -5676,6 +5742,11 @@ def get_transitive_graph(
         "partial": fetched["partial"],
         "truncated": fetched["truncated"],
     }
+    ctx.attach_relocation(result)
+    for row in result["nodes"]:
+        ctx.attach_relocation(row)
+    if fetched.get("relocations"):
+        result["relocations"] = fetched["relocations"]
     if fetched.get("notes"):
         result["notes"] = list(fetched["notes"])
     if fetched.get("capabilityUnavailable"):
@@ -5781,6 +5852,14 @@ def get_vulnerability_paths(
         "partial": fetched.get("partial", True),
         "truncated": fetched.get("truncated", False),
     }
+    ctx.attach_relocation(result)
+    # A non-vulnerable node can still be a relocated artifact. Keep that
+    # evidence keyed by GAV even when no path points to it.
+    related = {
+        _gav_tuple(node)
+        for node in (fetched.get("nodes") or []) + (fetched.get("relocations") or [])
+    }
+    ctx.attach_related_relocations(result, include=related, exclude={_gav_tuple(result)})
     if fetched.get("capabilityUnavailable"):
         result["capabilityUnavailable"] = fetched["capabilityUnavailable"]
     if fetched.get("notes"):
@@ -5883,7 +5962,9 @@ def get_vulnerability_paths(
         if not vulns:
             continue
         vulns = _without_line_match(vulns)
-        gav = key_to_gav[key]
+        # Do not mutate the coordinate object passed to OSV.
+        gav = dict(key_to_gav[key])
+        ctx.attach_relocation(gav)
         best_path: Optional[List[int]] = None
         for idx in key_to_indices[key]:
             path = _reconstruct_path(predecessor, root_index, idx)
@@ -5905,6 +5986,9 @@ def get_vulnerability_paths(
             "vulnerabilities": vulns,
         })
 
+    for hit in hits:
+        for step in hit["path"]:
+            ctx.attach_relocation(step)
     result["vulnerabilityPaths"] = hits
     if unreachable:
         result["unreachableVulnerabilities"] = unreachable
@@ -8258,7 +8342,7 @@ def _gradle_closure_trees(
 
 
 def _plugin_upgrade_graphs(
-    markers: List[Dict[str, Any]], project_path: str, deadline: float, identity: bool,
+    markers: List[Dict[str, Any]], ctx: Optional["ResolutionContext"], deadline: float, identity: bool,
 ) -> List[_UpgradeGraphs]:
     """Resolve both marker pins before looking up any implementation graphs.
 
@@ -8267,12 +8351,6 @@ def _plugin_upgrade_graphs(
     walker as an ordinary published root. A failed marker never becomes a
     library substitution or an OSV query for the marker itself.
     """
-    ctx: Optional[ResolutionContext]
-    try:
-        ctx = build_resolution_context({"projectPath": project_path})
-        ctx.tool_deadline = deadline
-    except Exception:
-        ctx = None
     pins = [_upgrade_endpoint(row, before=before) for row in markers for before in (True, False)]
     implementations = _resolve_plugin_markers(pins, ctx, deadline)
     roots: Dict[Tuple[str, str, str], None] = {}
@@ -8379,6 +8457,7 @@ def compare_upgrade_closure(args: Dict) -> Dict[str, Any]:
     launched_gradle = False
     requests: Optional[List[Dict[str, Any]]] = None
     before, after = None, None
+    ctx: Optional[ResolutionContext] = None
     if libraries and not identity:
         if graph_source == "gradle":
             fetched = _gradle_closure_trees(project_path, libraries, substitution)
@@ -8406,7 +8485,14 @@ def compare_upgrade_closure(args: Dict) -> Dict[str, Any]:
     deadline = None
     if markers:
         deadline = _now() + TOOL_DEADLINE
-        groups.extend(_plugin_upgrade_graphs(markers, project_path, deadline, identity))
+        # A POM comparison accepts just one upgrade, so a marker can only
+        # share this request with Gradle libraries (which read no POMs).
+        try:
+            ctx = build_resolution_context({"projectPath": project_path})
+            ctx.tool_deadline = deadline
+        except Exception:
+            ctx = None
+        groups.extend(_plugin_upgrade_graphs(markers, ctx, deadline, identity))
     failures = [row for row in upgrades_out if row.get("error")]
     notes: List[str] = []
     if markers:
@@ -8473,6 +8559,9 @@ def compare_upgrade_closure(args: Dict) -> Dict[str, Any]:
         )
     if requests is not None:
         result["requests"] = requests
+    if ctx:
+        # Relocation belongs to one exact before/after pin, never both.
+        ctx.attach_related_relocations(result)
     _log_upgrade_closure(result, before=before, after=after, launched_gradle=launched_gradle)
     return result
 
@@ -8779,6 +8868,12 @@ def detect_dependency_conflicts(
         "errors": errors,
         "notes": notes,
     }
+    for conflict in conflicts:
+        for source in conflict["sources"]:
+            ctx.attach_relocation(
+                source, (conflict["groupId"], conflict["artifactId"], source["version"]),
+            )
+    ctx.attach_related_relocations(out)
     return _with_capability(out, capability)
 
 
@@ -9958,7 +10053,7 @@ def resolve_dependency_license(
 
     pom_name: Optional[str] = None
     pom_url: Optional[str] = None
-    pom_xml = fetch_pom(group_id, artifact_id, resolved_version, ctx) if resolved_version else None
+    pom_xml = _read_observed_pom(group_id, artifact_id, resolved_version, ctx) if resolved_version else None
     if pom_xml:
         pom_entries = extract_licenses_from_pom(pom_xml)
         if pom_entries:
@@ -10010,6 +10105,7 @@ def resolve_dependency_license(
     result = _license_result(
         group_id, artifact_id, resolved_version, spdx_id, name, url, category, source,
     )
+    ctx.attach_relocation(result)
     _attach_version_provenance(result, metadata, resolved_version, source_key="versionSource")
     return result
 
@@ -10564,6 +10660,10 @@ def check_license_compliance(
     }
     if errors:
         out["errors"] = errors
+    for row in results:
+        ctx.attach_relocation(row)
+        ctx.attach_relocation(row["root"])
+    ctx.attach_related_relocations(out, exclude={_gav_tuple(row) for row in results})
     return _with_capability(out, capability)
 
 
@@ -10585,23 +10685,19 @@ def extract_relocation_from_pom(
     (package relocation for shading, an unrelated concept) also uses the
     `<relocation>` tag, so an unscoped search would false-positive on a POM
     that shades dependencies but never relocates its own coordinates."""
-    xml = _strip_xml_comments(pom_xml)
-    dm_m = re.search(
-        r"<distributionManagement>([\s\S]*?)</distributionManagement>", xml
-    )
-    if not dm_m:
+    if "<relocation" not in pom_xml:
         return None
-    reloc_m = re.search(r"<relocation>([\s\S]*?)</relocation>", dm_m.group(1))
-    if not reloc_m:
+    distribution = _maven_project_sections(pom_xml).get("distributionManagement")
+    if not distribution:
         return None
-    block = reloc_m.group(1)
-    gid_m = _extract_tag(block, "groupId")
-    aid_m = _extract_tag(block, "artifactId")
-    ver_m = _extract_tag(block, "version")
+    block = dict(_maven_children(distribution)).get("relocation")
+    if block is None:
+        return None
+    fields = dict(_maven_children(block))
     return {
-        "groupId": gid_m.strip() if gid_m else group_id,
-        "artifactId": aid_m.strip() if aid_m else artifact_id,
-        "version": ver_m.strip() if ver_m else version,
+        "groupId": fields.get("groupId", "").strip() or group_id,
+        "artifactId": fields.get("artifactId", "").strip() or artifact_id,
+        "version": fields.get("version", "").strip() or version,
     }
 
 
@@ -10636,9 +10732,9 @@ def resolve_plugin_marker_implementation(
             remaining = ctx.tool_deadline - _now()
             if remaining <= 0:
                 return None
-            pom = fetch_pom(group_id, artifact_id, version, ctx, deadline_monotonic=time.monotonic() + remaining)
+            pom = _read_observed_pom(group_id, artifact_id, version, ctx, deadline_monotonic=time.monotonic() + remaining)
         else:
-            pom = fetch_pom(group_id, artifact_id, version, ctx)
+            pom = _read_observed_pom(group_id, artifact_id, version, ctx)
     except Exception:
         return None
     if not pom:
@@ -10939,7 +11035,7 @@ def discover_github_repo(
     *, errors: Optional[List[Dict[str, Any]]] = None,
 ) -> Optional[Dict[str, str]]:
     """Try POM SCM, then guess from groupId. Returns {owner, repo} or None."""
-    pom = fetch_pom(
+    pom = _read_observed_pom(
         group_id, artifact_id, version, ctx,
         on_failure=lambda code: _changelog_failure(errors, "pom", code),
     )
@@ -11376,6 +11472,7 @@ def _get_dependency_changes_impl(
     changelog = _resolve_changelog(
         group_id, artifact_id, to_version, ctx, versions=versions, errors=errors,
     )
+    ctx.attach_relocation(result, (group_id, artifact_id, to_version))
     entries = {}
     if changelog:
         result["repositoryUrl"] = changelog["repositoryUrl"]
@@ -14696,6 +14793,10 @@ class _MavenManagement:
         content = locate_pom(*gav, self.ctx, deadline_monotonic=self.deadline)
         model = _maven_pom(_maven_project_sections(content), published=gav) if content else None
         self.external[gav] = model if model and model.xml and model.gav == gav else None
+        if self.external[gav]:
+            # Observe the actual external POM, before the management-only
+            # view discards distributionManagement. Reject mismatched GAVs.
+            self.ctx.observe_pom(*gav, content)
         return self.external[gav]
 
     def expand(self, gav: Tuple[str, str, str], path: str, ctx: "ResolutionContext") -> List[Dict]:
@@ -16826,12 +16927,15 @@ def handle_expand_bom(args: Dict) -> Any:
     artifact_id = args["artifactId"]
     version = args["version"]
     managed = expand_bom(group_id, artifact_id, version, ctx)
-    return {
+    result = {
         "groupId": group_id,
         "artifactId": artifact_id,
         "version": version,
         "managed": managed,
     }
+    ctx.attach_relocation(result)
+    ctx.attach_related_relocations(result, exclude={_gav_tuple(result)})
+    return result
 
 
 @_with_observed_at
@@ -16866,7 +16970,19 @@ def handle_scan_project_dependencies(args: Dict) -> Any:
     project_path = args.get("projectPath") or os.getcwd()
     ctx = build_resolution_context(args)
     scan = scan_project(project_path, ctx=ctx)
-    return flatten_scan_result(scan)
+    result = flatten_scan_result(scan)
+    # A Maven scan opens external management POMs. Keep each imported
+    # platform or managing parent attached to its own GAV.
+    platforms: Set[_GavKey] = set()
+    for row in result["dependencies"]:
+        if row.get("isPlatform"):
+            ctx.attach_relocation(row)
+            platforms.add(_gav_tuple(row))
+        if row.get("managedBy"):
+            row["managedBy"] = dict(row["managedBy"])
+            ctx.attach_relocation(row["managedBy"])
+    ctx.attach_related_relocations(result, exclude=platforms)
+    return result
 
 
 def _verify_safe_upgrades(
@@ -16965,7 +17081,9 @@ def handle_get_dependency_vulnerabilities(args: Dict) -> Any:
 
     results = []
     capability: Optional[str] = None
-    for entry in _query_osv_dependencies(original_deps, ctx, deadline):
+    for dep, entry in zip(original_deps, _query_osv_dependencies(original_deps, ctx, deadline)):
+        if ctx is not None:
+            ctx.attach_relocation(entry, _gav_tuple(dep))
         findings = entry.get("vulnerabilities") or []
         entry["vulnerabilities"] = _without_line_match(findings)
         entry["vulnerabilityCount"] = len(findings)
@@ -17043,13 +17161,14 @@ def handle_get_dependency_health(args: Dict) -> Any:
             if target_version:
                 result["version"] = target_version
             implementation = resolve_plugin_marker_implementation(group_id, artifact_id, target_version, ctx)
+            ctx.attach_relocation(result)
             if not implementation:
                 result["implementationStatus"] = "unknown"
                 result["healthError"] = "Plugin implementation unknown"
                 result["capabilityUnavailable"] = _MARKER_UNRESOLVED
                 return result
             result["implementationStatus"] = "resolved"
-            result["resolvedImplementation"] = implementation
+            result["resolvedImplementation"] = dict(implementation)
             group_id = implementation["groupId"]
             artifact_id = implementation["artifactId"]
             target_version = implementation["version"]
@@ -17057,8 +17176,13 @@ def handle_get_dependency_health(args: Dict) -> Any:
         gh_repo = None
         pom_licenses: List[Dict[str, Optional[str]]] = []
         if target_version:
-            pom = fetch_pom(group_id, artifact_id, target_version, ctx)
+            pom = _read_observed_pom(group_id, artifact_id, target_version, ctx)
             if pom:
+                if marker:
+                    ctx.attach_relocation(result["resolvedImplementation"])
+                else:
+                    result["version"] = target_version
+                    ctx.attach_relocation(result)
                 gh_repo = extract_github_repo_from_pom(pom)
                 pom_licenses = extract_licenses_from_pom(pom)
                 scm_url = extract_scm_url_from_pom(pom)
@@ -17220,10 +17344,12 @@ def handle_get_dependency_license(args: Dict) -> Any:
         try:
             return resolve_dependency_license(group_id, artifact_id, version, ctx)
         except Exception as e:
-            return _license_result(
+            result = _license_result(
                 group_id, artifact_id, version, None, None, None, "unknown", None,
                 error=str(e),
             )
+            ctx.attach_relocation(result)
+            return result
 
     # #400: bounded parallel fan-out, order preserved.
     results, _partial = _map_parallel(deps, _license_one)
@@ -17761,6 +17887,23 @@ def handle_audit_project_dependencies(args: Dict) -> Any:
         summary["withIssues"] = len(output_deps)
         summary["clean"] = summary["total"] - summary["withIssues"]
 
+    # Marker and license probes may have read a stub even when metadata
+    # failed. Scope every annotation to a visible original GAV, after
+    # onlyIssues filtering, and never dump the context's map on the audit.
+    visible = {
+        (row["groupId"], row["artifactId"], row.get("currentVersion") or "") for row in output_deps
+    }
+    for row in output_deps:
+        original = (row["groupId"], row["artifactId"], row.get("currentVersion") or "")
+        ctx.attach_relocation(row, original)
+        if row.get("managedBy") and (not only_issues or _gav_tuple(row["managedBy"]) in visible):
+            row["managedBy"] = dict(row["managedBy"])
+            ctx.attach_relocation(row["managedBy"])
+    if licenses_section:
+        for row in licenses_section["dependencies"]:
+            if _gav_tuple(row) in visible:
+                ctx.attach_relocation(row)
+
     out: Dict[str, Any] = {
         "buildSystem": scan["buildSystem"],
         "dependencies": output_deps,
@@ -17768,6 +17911,10 @@ def handle_audit_project_dependencies(args: Dict) -> Any:
     }
     if only_issues:
         out["onlyIssues"] = True
+    elif len(filtered) == len(scan["dependencies"]):
+        # A complete Maven scan can also have external parent and imported
+        # BOM observations that have no dependency row of their own.
+        ctx.attach_related_relocations(out, exclude=visible)
     if default_resolved_from is not None:
         out["defaultResolvedFrom"] = default_resolved_from
     if licenses_section is not None:
@@ -18155,12 +18302,15 @@ def handle_check_version_compatibility(args: Dict) -> Any:
     ctx = None
     if spring_boot:
         ctx = build_resolution_context(args)
-    return check_version_compatibility(
+    result = check_version_compatibility(
         spring_boot=spring_boot,
         android=android if isinstance(android, dict) else None,
         dependencies=dependencies,
         ctx=ctx,
     )
+    if ctx:
+        ctx.attach_related_relocations(result)
+    return result
 
 
 @_with_observed_at
@@ -18202,6 +18352,18 @@ _GAV_SCHEMA: Dict[str, Any] = {
         "groupId": {"type": "string"},
         "artifactId": {"type": "string"},
         "version": {"type": "string"},
+    },
+}
+_OBSERVED_GAV_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {**_GAV_SCHEMA["properties"], "relocatedTo": _GAV_SCHEMA},
+}
+_RELOCATIONS_SCHEMA: Dict[str, Any] = {
+    "type": "array",
+    "description": "Original coordinates and their own POM relocations in a graph or aggregate.",
+    "items": {
+        **_OBSERVED_GAV_SCHEMA,
+        "required": ["groupId", "artifactId", "version", "relocatedTo"],
     },
 }
 _RESOLVED_FROM_SCHEMA: Dict[str, Any] = {
@@ -18279,7 +18441,7 @@ _MANAGED_BY_SCHEMA: Dict[str, Any] = {
     "properties": {
         "kind": {"type": "string", "enum": ["pom", "bom"]},
         "file": {"type": "string", "description": "Managing project POM relative to the project root."},
-        **_GAV_SCHEMA["properties"],
+        **_OBSERVED_GAV_SCHEMA["properties"],
     },
     "required": ["kind"],
 }
@@ -18362,6 +18524,7 @@ _LICENSE_RESULT_SCHEMA: Dict[str, Any] = {
         "notes": {"type": "string"},
         "source": {"type": ["string", "null"]},
         "versionSource": _VERSION_SOURCE_SCHEMA,
+        "relocatedTo": _GAV_SCHEMA,
         **_BUILD_ROUTE_PROPERTIES,
         "error": {"type": "string"},
         "resolvedFrom": _RESOLVED_FROM_SCHEMA,
@@ -18617,6 +18780,7 @@ TOOLS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "observedAt": _OBSERVED_AT_SCHEMA,
+                "relocatedTo": _GAV_SCHEMA,
                 "groupId": {"type": "string"},
                 "artifactId": {"type": "string"},
                 "fromVersion": {"type": "string"},
@@ -18690,6 +18854,7 @@ TOOLS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "observedAt": _OBSERVED_AT_SCHEMA,
+                "relocations": _RELOCATIONS_SCHEMA,
                 "buildSystem": {"type": "string"},
                 "dependencies": {
                     "type": "array",
@@ -18697,6 +18862,7 @@ TOOLS: List[Dict[str, Any]] = [
                         "type": "object",
                         "properties": {
                             "groupId": {"type": "string"},
+                            "relocatedTo": _GAV_SCHEMA,
                             "artifactId": {"type": "string"},
                             "version": {"type": ["string", "null"]},
                             "effectiveVersion": {"type": "string"},
@@ -18740,6 +18906,8 @@ TOOLS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "observedAt": _OBSERVED_AT_SCHEMA,
+                "relocations": _RELOCATIONS_SCHEMA,
+                "relocatedTo": _GAV_SCHEMA,
                 "groupId": {"type": "string"},
                 "artifactId": {"type": "string"},
                 "version": {"type": "string"},
@@ -18767,10 +18935,12 @@ TOOLS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "observedAt": _OBSERVED_AT_SCHEMA,
+                "relocations": _RELOCATIONS_SCHEMA,
+                "relocatedTo": _GAV_SCHEMA,
                 "groupId": {"type": "string"},
                 "artifactId": {"type": "string"},
                 "version": {"type": "string"},
-                "nodes": {"type": "array", "items": _GAV_SCHEMA},
+                "nodes": {"type": "array", "items": _OBSERVED_GAV_SCHEMA},
                 "edges": {
                     "type": "array",
                     "items": {
@@ -18807,6 +18977,8 @@ TOOLS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "observedAt": _OBSERVED_AT_SCHEMA,
+                "relocations": _RELOCATIONS_SCHEMA,
+                "relocatedTo": _GAV_SCHEMA,
                 "groupId": {"type": "string"},
                 "artifactId": {"type": "string"},
                 "version": {"type": "string"},
@@ -18815,8 +18987,8 @@ TOOLS: List[Dict[str, Any]] = [
                     "items": {
                         "type": "object",
                         "properties": {
-                            "vulnerableNode": {"type": "string"},
-                            "path": {"type": "array", "items": _GAV_SCHEMA},
+                            "vulnerableNode": _OBSERVED_GAV_SCHEMA,
+                            "path": {"type": "array", "items": _OBSERVED_GAV_SCHEMA},
                             "vulnerabilities": {"type": "array", "items": _VULN_ITEM_SCHEMA},
                         },
                         "required": ["vulnerableNode", "path", "vulnerabilities"],
@@ -18826,7 +18998,16 @@ TOOLS: List[Dict[str, Any]] = [
                 "truncated": {"type": "boolean"},
                 "capabilityUnavailable": {"type": "string"},
                 "notes": {"type": "array", "items": {"type": "string"}},
-                "unreachableVulnerabilities": {"type": "array", "items": {"type": "object"}},
+                "unreachableVulnerabilities": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "vulnerableNode": _OBSERVED_GAV_SCHEMA,
+                            "vulnerabilities": {"type": "array", "items": _VULN_ITEM_SCHEMA},
+                        },
+                    },
+                },
             },
             "required": ["groupId", "artifactId", "version", "vulnerabilityPaths", "partial", "truncated"],
         },
@@ -18851,6 +19032,7 @@ TOOLS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "observedAt": _OBSERVED_AT_SCHEMA,
+                "relocations": _RELOCATIONS_SCHEMA,
                 "buildSystem": {"type": "string"},
                 "strategy": {"type": "string"},
                 "conflicts": {
@@ -18871,6 +19053,7 @@ TOOLS: List[Dict[str, Any]] = [
                                     "properties": {
                                         "version": {"type": "string"},
                                         "via": {"type": "array", "items": {"type": "string"}},
+                                        "relocatedTo": _GAV_SCHEMA,
                                         "minDepth": {"type": ["integer", "null"]},
                                     },
                                 },
@@ -18938,6 +19121,7 @@ TOOLS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "observedAt": _OBSERVED_AT_SCHEMA,
+                "relocations": _RELOCATIONS_SCHEMA,
                 "compatible": {"type": "boolean"},
                 "conflicts": {
                     "type": "array",
@@ -19000,6 +19184,7 @@ TOOLS: List[Dict[str, Any]] = [
                         "type": "object",
                         "properties": {
                             "groupId": {"type": "string"},
+                            "relocatedTo": _GAV_SCHEMA,
                             "artifactId": {"type": "string"},
                             "version": {"type": "string"},
                             "vulnerabilities": {"type": "array", "items": _VULN_ITEM_SCHEMA},
@@ -19055,11 +19240,12 @@ TOOLS: List[Dict[str, Any]] = [
                         "properties": {
                             "observedAt": _OBSERVED_AT_SCHEMA,
                             "groupId": {"type": "string"},
+                            "relocatedTo": _GAV_SCHEMA,
                             "artifactId": {"type": "string"},
                             "version": {"type": "string"},
                             "versionCount": {"type": "integer"},
                             "implementationStatus": _IMPLEMENTATION_STATUS_SCHEMA,
-                            "resolvedImplementation": _GAV_SCHEMA,
+                            "resolvedImplementation": _OBSERVED_GAV_SCHEMA,
                             "capabilityUnavailable": {"type": "string"},
                             "healthError": {"type": "string"},
                             "repository": {"type": ["object", "null"]},
@@ -19185,6 +19371,7 @@ TOOLS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "observedAt": _OBSERVED_AT_SCHEMA,
+                "relocations": _RELOCATIONS_SCHEMA,
                 "policy": {"type": "object"},
                 "summary": {
                     "type": "object",
@@ -19203,6 +19390,7 @@ TOOLS: List[Dict[str, Any]] = [
                         "type": "object",
                         "properties": {
                             "groupId": {"type": "string"},
+                            "relocatedTo": _GAV_SCHEMA,
                             "artifactId": {"type": "string"},
                             "version": {"type": "string"},
                             "license": {"type": ["string", "null"]},
@@ -19212,7 +19400,7 @@ TOOLS: List[Dict[str, Any]] = [
                             "relation": {"type": "string"},
                             "verdict": {"type": "string"},
                             "reason": {"type": "string"},
-                            "root": _GAV_SCHEMA,
+                            "root": _OBSERVED_GAV_SCHEMA,
                             "source": {"type": "string"},
                             "error": {"type": "string"},
                         },
@@ -19290,6 +19478,7 @@ TOOLS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "observedAt": _OBSERVED_AT_SCHEMA,
+                "relocations": _RELOCATIONS_SCHEMA,
                 "buildSystem": {"type": "string"},
                 "onlyIssues": {"type": "boolean"},
                 "capabilityUnavailable": {"type": "string"},
@@ -19357,6 +19546,12 @@ TOOLS: List[Dict[str, Any]] = [
                 },
                 "partial": {"type": "boolean"},
                 "mavenIssues": _MAVEN_ISSUES_SCHEMA,
+                "licenses": {
+                    "type": "object",
+                    "properties": {
+                        "dependencies": {"type": "array", "items": _OBSERVED_GAV_SCHEMA},
+                    },
+                },
                 "summary": {
                     "type": "object",
                     "properties": {
@@ -19671,6 +19866,7 @@ TOOLS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "observedAt": _OBSERVED_AT_SCHEMA,
+                "relocations": _RELOCATIONS_SCHEMA,
                 "graphSource": {"type": "string", "enum": ["gradle", "pom"]},
                 "advisory": {
                     "type": "string",
@@ -19813,6 +20009,7 @@ TOOLS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "observedAt": _OBSERVED_AT_SCHEMA,
+                "relocatedTo": _GAV_SCHEMA,
                 "groupId": {"type": "string"},
                 "artifactId": {"type": "string"},
                 "version": {"type": "string"},

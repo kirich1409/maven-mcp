@@ -108,6 +108,8 @@ rejects more than one upgrade. `includeLicenses` defaults to true.
    `unknown` or the row has an `error`, report the gap alongside successful previews.
    Do not infer safety from an empty list or substitute an implementation pin in the build.
 
+Show each `relocations[]` entry with its original version. Do not assign a redirect to both sides of the comparison. Recheck a changed target before proposing an edit. Follow the relocation procedure in `/latest-version` for each target.
+
 ## Decision row
 
 One CVE, in this order. Same row as `/check-deps`. Do not paraphrase `summary`.

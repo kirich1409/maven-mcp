@@ -291,7 +291,7 @@ _FIXTURES = {
         "groupId": "com.example", "artifactId": "app", "version": "1.0",
         "vulnerabilityPaths": [
             {
-                "vulnerableNode": "com.example:vulnerable-lib:1.0",
+                "vulnerableNode": {"groupId": "com.example", "artifactId": "vulnerable-lib", "version": "1.0"},
                 "path": [
                     {"groupId": "com.example", "artifactId": "app", "version": "1.0"},
                     {"groupId": "com.example", "artifactId": "vulnerable-lib", "version": "1.0"},
@@ -640,6 +640,12 @@ def _metadata_xml(versions):
     ).encode()
 
 
+_RELOCATION = (
+    "<distributionManagement><relocation><groupId>new.group</groupId>"
+    "</relocation></distributionManagement>"
+)
+
+
 class RealHandlerOutputSchemaTest(unittest.TestCase):
     """Schema properties are a subset of the dict the shipped handler returns,
     and tools/call copies that dict into structuredContent."""
@@ -691,6 +697,34 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
                 args["includeVulnerabilities"] = False
             return handler(args)
 
+    def _managed_response(self, handler):
+        def managed(artifact, kind=""):
+            return (
+                "<dependencyManagement><dependencies><dependency>"
+                f"<groupId>com.example</groupId><artifactId>{artifact}</artifactId>"
+                f"<version>1.2.3</version>{kind}</dependency></dependencies></dependencyManagement>"
+            )
+
+        imported = "<type>pom</type><scope>import</scope>"
+        pom = (
+            f"<project>{managed('lib', imported)}"
+            "<dependencies><dependency><groupId>com.example</groupId><artifactId>app</artifactId>"
+            "</dependency></dependencies></project>"
+        )
+        responses = [
+            f"<project>{_RELOCATION}{managed('nested', imported)}</project>",
+            f"<project>{_RELOCATION}{managed('app')}</project>",
+        ]
+        with temp_project({"pom.xml": pom}) as root, unittest.mock.patch.object(
+            server, "locate_pom", side_effect=responses,
+        ), unittest.mock.patch.object(
+            server, "fetch_metadata", return_value={"versions": ["1.2.3"]},
+        ), unittest.mock.patch.object(server, "check_relocation", return_value=None):
+            args = {"projectPath": root}
+            if handler is server.handle_audit_project_dependencies:
+                args["includeVulnerabilities"] = False
+            return handler(args)
+
     def test_get_dependency_changes(self):
         markdown = "## [2.0.0]\n\nShipped the thing\n"
         payload = {
@@ -700,7 +734,7 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
         }
         pom = (
             '<?xml version="1.0"?><project><scm>'
-            "<url>https://github.com/ktorio/ktor</url></scm></project>"
+            f"<url>https://github.com/ktorio/ktor</url></scm>{_RELOCATION}</project>"
         )
         nexus = "https://nexus.example.com/m2"
         # Declared 401 then Central 200, so the real return carries both
@@ -748,6 +782,7 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
 
     def test_scan_project_dependencies(self):
         gradle = self._gradle_response(server.handle_scan_project_dependencies)
+        managed = self._managed_response(server.handle_scan_project_dependencies)
         pom = (
             "<project><profiles><profile><id>ci</id></profile></profiles>"
             "<parent><groupId>com.example</groupId><artifactId>base</artifactId>"
@@ -767,13 +802,15 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
         with temp_project({"pom.xml": pom}) as root, unittest.mock.patch.object(
             server, "build_resolution_context", return_value=empty_ctx()
         ), unittest.mock.patch.object(server, "locate_pom", side_effect=server.fetch_pom):
-            out = self._dispatch("scan_project_dependencies", {"projectPath": root}, other_responses=[gradle])
+            out = self._dispatch("scan_project_dependencies", {"projectPath": root}, other_responses=[gradle, managed])
         self.assertEqual(out["buildSystem"], "maven")
         self.assertEqual(out["dependencies"][0]["artifactId"], "lib")
 
     def test_check_version_compatibility_cached_spring_boot_bom(self):
         pom = b"""<project><groupId>org.springframework.boot</groupId>
           <artifactId>spring-boot-dependencies</artifactId><version>3.2.0</version>
+          <distributionManagement><relocation><artifactId>new-bom</artifactId>
+          </relocation></distributionManagement>
           <dependencyManagement><dependencies><dependency><groupId>test</groupId>
           <artifactId>library</artifactId><version>1.0</version></dependency>
           </dependencies></dependencyManagement></project>"""
@@ -788,6 +825,7 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
         request.assert_called_once()
         self.assertNotIn("observedAt", live)
         self.assertFalse(warm["compatible"])
+        self.assertEqual(warm["relocations"][0]["relocatedTo"]["artifactId"], "new-bom")
         self.assertTrue(warm.pop("observedAt").endswith("Z"))
         self.assertEqual(warm, live)
         local = server.handle_check_version_compatibility({"android": {"agp": "8.0", "gradle": "7.0"}})
@@ -819,7 +857,7 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
     def test_get_dependency_health(self):
         pom = (
             '<?xml version="1.0"?><project>'
-            "<scm><url>https://github.com/square/okhttp</url></scm>"
+            f"{_RELOCATION}<scm><url>https://github.com/square/okhttp</url></scm>"
             "<licenses><license><name>Apache-2.0</name></license></licenses>"
             "</project>"
         )
@@ -903,6 +941,7 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
 
     def test_audit_project_dependencies(self):
         gradle = self._gradle_response(server.handle_audit_project_dependencies)
+        managed = self._managed_response(server.handle_audit_project_dependencies)
         pom = (
             "<project>"
             "<profiles><profile><id>ci</id></profile></profiles>"
@@ -933,13 +972,14 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
             "<project><distributionManagement><relocation>"
             "<groupId>com.example</groupId><artifactId>lib-new</artifactId>"
             "<version>1.2.3</version>"
-            "</relocation></distributionManagement></project>"
+            "</relocation></distributionManagement>"
+            "<licenses><license><name>Apache-2.0</name></license></licenses></project>"
         ).encode()
         responses = [
             http_error("https://nexus.example.com/m2", 401, "Unauthorized"),
             http_error("https://nexus.example.com/m2", 401, "Unauthorized"),
             (200, relocation),
-        ]
+        ] * 2  # Metadata and POM are also read for the license report.
         library_request = mock_urlopen(responses)
 
         def audit_request(request, *args, **kwargs):
@@ -948,7 +988,8 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
             if request.full_url.endswith("maven-metadata.xml"):
                 return mock_urlopen((200, _metadata_xml(["1.2.3", "1.3.0"])))(request)
             marker = (
-                b"<project><dependencies><dependency><groupId>example</groupId>"
+                b"<project><licenses><license><name>Apache-2.0</name></license></licenses>"
+                b"<dependencies><dependency><groupId>example</groupId>"
                 b"<artifactId>impl</artifactId><version>8</version></dependency></dependencies></project>"
             )
             return mock_urlopen((200, marker))(request)
@@ -964,7 +1005,9 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
                 server._metadata_url(server.MAVEN_CENTRAL_URL, "com.example", "lib"),
                 200, _metadata_xml(["1.2.3", "1.3.0"]),
             )
-            out = self._dispatch("audit_project_dependencies", {"projectPath": root, "onlyIssues": True}, other_responses=[gradle])
+            out = self._dispatch("audit_project_dependencies", {
+                "projectPath": root, "onlyIssues": True, "includeLicenses": True,
+            }, other_responses=[gradle, managed])
         self.assertEqual(out["summary"]["total"], 2)
         self.assertEqual(out["dependencies"][1]["resolvedImplementation"]["version"], "8")
         self.assertEqual(out["summary"]["incompleteChecks"], 2)

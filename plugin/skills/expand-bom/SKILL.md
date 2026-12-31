@@ -29,6 +29,8 @@ Import-scope BOMs referenced by the target BOM are expanded recursively with fir
 merge order (an entry already seen is never overwritten by a nested import) — the same
 semantics as Maven's own dependency-management resolution.
 
+Report the BOM's `relocatedTo` separately from imported or parent POMs in `relocations[]`. The current managed list still describes the original BOM. Follow the relocation procedure in `/latest-version` for each target.
+
 ## Error handling
 
 - BOM POM not found / not a BOM → say so; do not fabricate managed versions.

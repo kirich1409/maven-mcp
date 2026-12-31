@@ -46,6 +46,8 @@ version-freshness or vulnerability checking.
 3. Surface `deadRepositoryHints` when present (e.g. a lingering `jcenter()` declaration —
    read-only since 2021, fully sunset).
 
+Report a BOM or parent redirect (`relocatedTo` or `relocations[]`) on its own coordinate. A library managed by that POM keeps its own identity. Follow the relocation procedure in `/latest-version` for each target.
+
 ## Constraints and non-goals
 
 - Not for checking whether any of these are outdated or vulnerable — use `/check-deps` or

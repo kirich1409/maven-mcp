@@ -20,6 +20,41 @@ A missing field was not computed. `capabilityUnavailable`, `partial: true`, and 
 
 `observedAt` is the UTC timestamp of the oldest disk-cache entry used for this answer. A cached result keeps its original status, including `exists` or `absent`. Live-only answers omit the field. Version, comparison, health, license and audit rows can also carry individual times. The enclosing timestamp covers the entire request, including inputs to summaries. A live row in a mixed response does not inherit another row's timestamp. The live probes in `verify_coordinates` and requests with authorization bypass the disk cache.
 
+### Maven relocation
+
+When a tool reads a POM with a project-level `distributionManagement/relocation`,
+`relocatedTo` gives the complete target. Omitted group, artifact or version fields
+keep the values of the original coordinate. For example, a POM for `org.old:util:1`
+that sets only `groupId` to `org.new` yields this observation.
+
+```json
+{
+  "groupId": "org.old",
+  "artifactId": "util",
+  "version": "1",
+  "relocatedTo": {"groupId": "org.new", "artifactId": "util", "version": "1"}
+}
+```
+
+- The original listing stays `exists`. Its `published`, `source`, `latestVersion`
+  and `candidates` describe the original artifact. Comparison and audit inspect
+  the current pin. A changelog observation belongs to `toVersion`. Health uses
+  the inspected `version`, which can differ from `latestVersion`.
+- In a batch, look on the matching row. A marker and its implementation can
+  relocate independently. Health puts the latter on `resolvedImplementation`.
+  A relocated BOM can appear on `managedBy` without changing the managed library.
+- A graph can put the field on its root, a node or a path step. Aggregate results
+  can also include `relocations[]` in the shape above, for example to distinguish
+  the two versions of an upgrade or to identify an imported POM outside the graph.
+  Each entry names the original coordinate whose POM contained the target.
+- A missing field gives no evidence about relocation. Metadata-only checks such as
+  `verify_coordinates` and `check_multiple_dependencies` do not inspect POMs.
+
+The server never follows the redirect. The skill calls `get_latest_version`
+separately for the new group and artifact with the same `projectPath`, `line` and
+`includePrereleases`. Stop on a cycle or an unavailable target. Never recommend the
+old coordinate or treat a copied target version as a verified release.
+
 ## Version lookup
 
 ### Source and build route

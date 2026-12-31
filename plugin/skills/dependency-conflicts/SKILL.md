@@ -29,6 +29,8 @@ across a project's dependency graph, and report which version wins.
 
 **No conflicts found:** say so; do not speculate about hidden ones.
 
+Match `relocatedTo` on a conflict source to that exact version. Entries under `relocations[]` may describe other POMs examined for this project. Follow the relocation procedure in `/latest-version` for each target.
+
 ## Known limitations
 
 For Maven, this unions per-root POM graphs resolved **in isolation** — it approximates
