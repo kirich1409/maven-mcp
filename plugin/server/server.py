@@ -5273,8 +5273,10 @@ def apply_bom_managed_versions(
             if gav not in expanded:
                 if _models is not None:
                     file = (source.get("managedBy") or {}).get("file")
-                    path = file or (f"{module}/pom.xml" if module else "pom.xml")
-                    expanded[gav] = _models.expand(gav, path)
+                    declared = (source.get("source") or {}).get("file") or "pom.xml"
+                    if declared == "pom.xml" and module:
+                        declared = f"{module}/pom.xml"
+                    expanded[gav] = _models.expand(gav, file or declared)
                 else:
                     expanded[gav] = expand_bom(*gav, ctx)
             rows = expanded[gav]
@@ -14793,6 +14795,18 @@ def _maven_reactor_poms(
         display = Path(os.path.relpath(path, root)).as_posix()
         try:
             pom = path.resolve()
+            # Maven accepts a module directory or a direct path to a POM
+            # with a custom filename. Only inspect paths in this reactor.
+            if path.name != "pom.xml":
+                inside = pom.is_relative_to(root)
+                # Retain a named XML file in diagnostics even when missing.
+                named_file = path.suffix.lower() in (".xml", ".pom")
+                if inside and pom.exists():
+                    named_file = pom.is_file()
+                if not named_file:
+                    display = (Path(display) / "pom.xml").as_posix()
+                    if inside:
+                        pom = (pom / "pom.xml").resolve()
         except (OSError, RuntimeError, ValueError):
             report(display, "Cannot resolve module path.")
             return
@@ -14834,8 +14848,6 @@ def _maven_reactor_poms(
             if child.anchor:
                 report(relative, "Skipped an absolute module path.")
                 continue
-            if child.name != "pom.xml":
-                child /= "pom.xml"
             visit(pom.parent / child, depth + 1)
         active.remove(relative)
 
@@ -15063,7 +15075,11 @@ def _scan_maven_module(
     managed_pins: List[Dict],
     issues: List[Dict],
 ) -> None:
-    label = os.path.dirname(path) or None
+    # Two explicitly named POM files in one directory can be distinct
+    # modules with different management. Keep their canonical paths.
+    custom = Path(path).name != "pom.xml"
+    label = path if custom else os.path.dirname(path) or None
+    file = path if custom else "pom.xml"
     props = _maven_properties(chain)
     needed: Set[_MavenManagementKey] = set()
     for dep in _maven_dependencies(sections.get("dependencies", ""), props):
@@ -15080,7 +15096,7 @@ def _scan_maven_module(
         elif not dep["version"]:
             needed.add(_management_key(dep))
         configuration = dep.pop("configuration")
-        dep["source"] = {"kind": "module-direct", "file": "pom.xml", "module": label}
+        dep["source"] = {"kind": "module-direct", "file": file, "module": label}
         dep["usages"] = [{"module": label, "configuration": configuration}]
         acc.append(dep)
 
@@ -15106,7 +15122,7 @@ def _scan_maven_module(
                 **coordinate,
                 "isPlatform": True,
                 "platformKind": "platform",
-                "source": {"kind": "module-direct", "file": "pom.xml", "module": label},
+                "source": {"kind": "module-direct", "file": file, "module": label},
                 "usages": [{"module": label, "configuration": "import"}],
             })
         else:

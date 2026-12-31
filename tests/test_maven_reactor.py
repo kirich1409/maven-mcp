@@ -174,6 +174,62 @@ class MavenScopeTest(unittest.TestCase):
 
 
 class MavenReactorTest(unittest.TestCase):
+    def test_explicit_module_pom_files_have_separate_source_paths_and_management(self):
+        # Maven 3.9.9 accepts both custom files in this directory as
+        # independent projects, even without shared/pom.xml.
+        files = {
+            "pom.xml": _project(_gav("root"), _modules(
+                "shared/a.xml", "shared/b.xml", "app/special.xml", "app/../shared/a.xml",
+            )),
+            "app/special.xml": _project(_gav("app"), _dependencies(_dependency("1.2"))),
+            "shared/a.xml": _project(_gav("a"), _management(_dependency("1.0")), _dependencies(_dependency())),
+            "shared/b.xml": _project(_gav("b"), _management(_dependency("2.0")), _dependencies(_dependency())),
+        }
+        with temp_project(files) as root, unittest.mock.patch.object(
+            server, "_read_pom_file", wraps=server._read_pom_file
+        ) as read:
+            scan, audit = _scan_and_audit(root)
+        self.assertEqual(read.call_count, 2 * len(files))
+        for result in (scan, audit):
+            self.assertNotIn("partial", result)
+            rows = {r["module"]: r for r in result["dependencies"]}
+            self.assertEqual(len(result["dependencies"]), 3)
+            for path, version in (("shared/a.xml", "1.0"), ("shared/b.xml", "2.0"), ("app/special.xml", "1.2")):
+                row = rows[path]
+                if result is scan:
+                    self.assertEqual(row["source"], path)
+                    self.assertEqual(row["version"] or row["effectiveVersion"], version)
+                else:
+                    self.assertEqual(row["source"]["file"], path)
+                    self.assertEqual(row["currentVersion"], version)
+                if path.startswith("shared/"):
+                    self.assertEqual(row["managedBy"]["file"], path)
+
+    def test_explicit_file_can_declare_submodules_and_report_its_own_import_error(self):
+        files = {
+            "pom.xml": _project(_gav("root"), _modules("app/special.xml")),
+            "app/special.xml": _project(_gav("app"), _modules("child"), _management(_bom("unavailable"))),
+            "app/child/pom.xml": _project(_gav("child"), _dependencies(_dependency("7"))),
+        }
+        with temp_project(files) as root, unittest.mock.patch.object(server, "locate_pom", return_value=None):
+            for result in _scan_and_audit(root):
+                self.assertTrue(result["partial"])
+                self.assertEqual({i["path"] for i in result["mavenIssues"]}, {"app/special.xml"})
+                rows = {r["module"]: r for r in result["dependencies"]}
+                self.assertEqual(rows["app/child"]["artifactId"], "lib")
+                self.assertEqual(rows["app/special.xml"]["artifactId"], "unavailable")
+
+    def test_missing_named_file_preserves_path_and_directory_with_xml_suffix_still_works(self):
+        files = {
+            "pom.xml": _project(_modules("app/missing.xml", "lib.xml")),
+            "lib.xml/pom.xml": _project(_dependencies(_dependency("7"))),
+        }
+        with temp_project(files) as root:
+            for result in _scan_and_audit(root):
+                self.assertTrue(result["partial"])
+                self.assertEqual([i["path"] for i in result["mavenIssues"]], ["app/missing.xml"])
+                self.assertEqual(result["dependencies"][0]["module"], "lib.xml")
+
     def test_commented_and_duplicate_modules_are_not_skipped_work(self):
         body = "<!-- <module>old</module> --><module>app</module>"
         self.assertEqual(server._parse_maven_modules(body), ["app"])
