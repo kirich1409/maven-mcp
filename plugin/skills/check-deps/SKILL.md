@@ -291,7 +291,7 @@ Apply only the groups the user confirms, after the preview above. Touch only ver
 
 - Catalog — `[versions]` or inline version in `[libraries]` / `[plugins]`
 - Module direct / Plugin DSL / Buildscript — inline version string in the build file
-- pom.xml — `<version>` inside the matching `<dependency>`
+- Maven — check the consuming module. For an explicit dependency version, inspect its literal or property in that module's POM. When `managedBy` is present, trace the managing POM or BOM import and explain which other modules a change would affect. Ask before changing shared management. Never insert a version into a versionless dependency just to apply an update.
 
 ### Catalog-aware edits (`catalog_entry`, #288)
 
