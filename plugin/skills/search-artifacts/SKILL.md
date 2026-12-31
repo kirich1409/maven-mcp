@@ -14,36 +14,32 @@ Search for Maven artifacts by keyword or partial coordinate when the exact
 
 ## Steps
 
-1. Take the user's search phrase as `query` — a keyword (`"json parsing"`) or partial
-   coordinate (`"okhttp"`, `"com.squareup:okhttp"`).
+1. Pass the user's keyword, field query such as `g:io.ktor`, or coordinate to
+   **`search_artifacts`**. A `groupId:artifactId:version` query ignores the version.
+   To check that exact version, use **`check_version_exists`**.
 
-2. Call **`search_artifacts`** with:
-   - `query`
-   - optional `limit` (default 10, clamped to [1, 100])
-   - optional `repositoryType` (`auto` / `nexus` / `artifactory` / `central`) — leave as
-     `auto` unless the user is on a closed/offline repository manager and wants to force a
-     backend
-   - optional `projectPath` for mirror/closed-mode resolution
+2. Set `limit` between 1 and 100 (default 10). Include `projectPath` when searching
+   in a project. Leave `repositoryType` on `auto` unless the user selects
+   `central`, `nexus` or `artifactory`. Respect offline and mirror configuration.
 
-3. Present `results` as a table: `groupId:artifactId`, `latestVersion`, `versionCount`. An omitted `latestVersion` means that coordinate has no bare stable. If
-   `searchBackendUnavailable` is present instead of results, say which backend was tried
-   and that the search could not be served (not "no results found").
+3. Show hits in index order. List `groupId:artifactId` and, when provided,
+   `indexLatest` and `versionCount`. An omitted count is unknown. A truncated
+   search can have more matches. Offer to raise the limit if appropriate.
 
-4. If `capabilityUnavailable` is present alongside empty `results`, the Central search
-   backend itself failed — say so explicitly instead of "no results found", and
-   distinguish the reason: `rate_limited` (Sonatype is throttling — a temporary
-   condition, worth retrying shortly), `blocked` (a bulk-load lockout — do not retry
-   aggressively), or `unreachable` (the backend could not be reached — a transient
-   outage or transport failure).
+4. Report `searchBackendUnavailable` as a configuration problem. For
+   `capabilityUnavailable`, distinguish throttling (`rate_limited`), a denied
+   request (`blocked`) and a failed connection or service (`unreachable`).
+   Keep any earlier hits and label the search incomplete. Avoid aggressive
+   retries, especially after a block. Report a miss only for an empty, complete
+   result without either error field.
 
-## Constraints and non-goals
+5. If the user did not specify an exact group and artifact, ask which coordinate
+   they meant. The first hit can be a repackaged fork. Treat `indexLatest` only
+   as a search hint. After confirmation call **`get_latest_version`** or, for a
+   pinned dependency, **`compare_dependency_versions`** for repository evidence.
 
-- Not for confirming a coordinate you already believe is correct isn't hallucinated —
-  that's the write-time guard hook's job (`verify_coordinates`), not a conversational
-  search.
+## When MCP is unavailable
 
-## Fallback (MCP unavailable only)
-
-Query the public Solr endpoint directly:
-`https://search.maven.org/solrsearch/select?q={query}&rows={limit}&wt=json`. Note that
-this skips closed-mode Nexus/Artifactory routing and any mirror configuration.
+Use the project's configured search service. In a public setup Maven Central
+supports `https://search.maven.org/solrsearch/select?q={query}&rows={limit}&wt=json`.
+URL-encode the query. Keep private or offline searches inside the configured network.

@@ -78,6 +78,8 @@ An override whose host differs from the public default still runs when offline m
 
 `search_artifacts` uses Maven Central outside closed mode. When offline mode, `MAVEN_MCP_REPOSITORY_BASE`, or a mirror is active, search goes to that base: Nexus 3 (`GET /service/rest/v1/search`) or Artifactory (GAVC for `group:artifact` coordinates, AQL for keywords). The manager is detected from the URL and the response. Set the tool argument `repositoryType`, or `MAVEN_MCP_REPOSITORY_TYPE`, to `auto` (default), `nexus`, `artifactory`, or `central`. An unknown manager returns an empty list and `searchBackendUnavailable`.
 
+Search follows Central offsets, Nexus continuation tokens and Artifactory result ranges. Check `truncated` and `capabilityUnavailable` before concluding that a search found nothing. An index hint (`indexLatest`) may differ from a published tag or a stable release. See [search results](tool-contract.md#search_artifacts).
+
 A Maven Central search that stays rate-limited reports `capabilityUnavailable: "rate_limited"` (HTTP 429). HTTP 403 reports `"blocked"`. Other failures report `"unreachable"`.
 
 ## Private repository credentials

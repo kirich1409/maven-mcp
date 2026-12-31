@@ -6,6 +6,10 @@ Refresh cached tool schemas and update client parsers and skills together. There
 
 Refresh `tools/list` before sending requests. Both transports now reject malformed nested items, extra fields and out-of-range values before dispatch. For example, sending 101 dependencies to `get_dependency_vulnerabilities` returns `-32602`. Split the batch into 100 and 1, keeping input order. See [Calling a tool](tool-contract.md#calling-a-tool) for the error format.
 
+## Search
+
+Replace `search_artifacts.results[].latestVersion` with the optional `indexLatest` display hint. The first indexed version can be a prerelease or a vendor variant. Use repository metadata for the chosen coordinate before proposing a pin. Omit an unknown `versionCount` in displays. Check `truncated` and retain partial hits when a later page failed. See [search results](tool-contract.md#search_artifacts).
+
 ## Latest version
 
 Remove `stabilityFilter`. The default selects the newest stable release. To include known prereleases in the ordering, pass `"includePrereleases": true`. This can select a newer preview even if an older stable exists. To prefer stable and allow a prerelease only as a fallback, retry with that flag only after a successful lookup without a stable match.

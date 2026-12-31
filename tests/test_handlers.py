@@ -1269,7 +1269,7 @@ class TestSearchArtifacts(unittest.TestCase):
         with _patch_urlopen([(200, _json(body))]):
             out = server.handle_search_artifacts({"query": "lib"})
         self.assertEqual(out["results"][0]["groupId"], "com.example")
-        self.assertEqual(out["results"][0]["latestVersion"], "1.0.0")
+        self.assertEqual(out["results"][0]["indexLatest"], "1.0.0")
 
     def test_non_200_yields_empty(self):
         # 503 is retryable (_is_retryable_status), so _request_with_retry

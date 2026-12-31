@@ -31,7 +31,7 @@ Upgrading from 1.1.0? See the [2.0 migration guide](docs/migration-2.0.md) for c
 | `get_dependency_health` | Assess adoption-worthiness: version/stability, GitHub activity, issue dynamics, license, owner — raw signals for a verdict |
 | `get_dependency_license` | SPDX / category license intelligence for direct dependencies |
 | `check_license_compliance` | Aggregate transitive licenses from artifact POMs; flag copyleft/risky vs project policy |
-| `search_artifacts` | Search artifacts (Maven Central Solr; Nexus/Artifactory in closed mode) |
+| `search_artifacts` | Discover coordinates in index order on Central, Nexus or Artifactory. Use [repository metadata](docs/tool-contract.md#search_artifacts) to check versions. |
 | `audit_project_dependencies` | Full audit: scan + version compare + vulnerability check |
 | `catalog_entry` | Generate/validate Gradle version-catalog entries (`libs.versions.toml`) with rule-correct aliases and minimal diffs |
 | `verify_coordinates` | Tri-state existence check + did-you-mean for hallucinated coordinates |

@@ -424,10 +424,11 @@ _FIXTURES = {
         "results": [{
             "groupId": "com.squareup.okhttp3",
             "artifactId": "okhttp",
-            "latestVersion": "4.12.0",
+            "indexLatest": "4.12.0",
             "versionCount": 40,
         }],
         "searchBackend": "central",
+        "truncated": False,
     },
     "audit_project_dependencies": {
         "buildSystem": "maven",
@@ -615,7 +616,7 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
     """Schema properties are a subset of the dict the shipped handler returns,
     and tools/call copies that dict into structuredContent."""
 
-    def _dispatch(self, name, arguments):
+    def _dispatch(self, name, arguments, *, other_responses=()):
         response = server._dispatch_message({
             "jsonrpc": "2.0",
             "id": 1,
@@ -628,7 +629,13 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
         payload = json.loads(result["content"][0]["text"])
         self.assertEqual(result["structuredContent"], payload)
         tool = next(t for t in server.TOOLS if t["name"] == name)
-        _assert_schema_properties_subset(payload, tool["outputSchema"])
+        # Some optional keys are exclusive to another outcome of the same
+        # handler. Validate all outcomes, then check their combined coverage.
+        observed = {}
+        for other in other_responses:
+            validate_against_schema(other, tool["outputSchema"])
+            observed.update(other)
+        _assert_schema_properties_subset({**observed, **payload}, tool["outputSchema"])
         validate_against_schema(payload, tool["outputSchema"])
         return payload
 
@@ -700,7 +707,12 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
         with temp_project({}) as root, unittest.mock.patch(
             "urllib.request.urlopen", side_effect=mock_urlopen([(200, json.dumps(solr).encode())])
         ):
-            out = self._dispatch("search_artifacts", {"query": "okhttp", "projectPath": root})
+            args = {"query": "okhttp", "projectPath": root}
+            with unittest.mock.patch.object(server, "http_get_cached", return_value=(403, b"")):
+                blocked = server.handle_search_artifacts(args)
+            with unittest.mock.patch.dict(os.environ, {"MAVEN_MCP_OFFLINE": "1"}):
+                offline = server.handle_search_artifacts({**args, "repositoryType": "central"})
+            out = self._dispatch("search_artifacts", args, other_responses=[blocked, offline])
         self.assertEqual(out["searchBackend"], "central")
         self.assertEqual(out["results"][0]["artifactId"], "okhttp")
 
