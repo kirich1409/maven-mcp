@@ -46,6 +46,8 @@ Version lookups use the repositories declared in the project. Maven Central, Goo
 
 `warnings` is one plain-language string when the selected version was found only on a public fallback, or a declared repository returned 401, 403, or 5xx. Both facts are one sentence when both are true, for example `1.5.0 found only on Maven Central (public fallback); declared repo https://nexus.example.com/m2 returned 401`. Public-repository failures stay in `repositoryErrors` and do not by themselves add the status clause. Transport errors and 429 do not add it. Empty `warnings` and `repositoryErrors` are omitted.
 
+`published` shows each repository's own `latest` and `release` tags, including snapshots and older releases. A missing tag stays absent. A newer version in another repository can therefore appear in `candidates` even when this repository's tags have not changed. See the [tool contract](tool-contract.md#repository-tags-and-partial-results) for an example.
+
 `mavenLocal()` is recognized and is not queried over HTTP. A repository URL that still contains `${...}` is used as written.
 
 ## Closed network

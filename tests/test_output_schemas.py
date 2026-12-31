@@ -605,7 +605,8 @@ class StructuredContentRoundTripTest(unittest.TestCase):
 def _metadata_xml(versions):
     body = "".join(f"<version>{v}</version>" for v in versions)
     return (
-        f"<metadata><versioning><versions>{body}</versions>"
+        f"<metadata><versioning><latest>{versions[-1]}</latest><release>{versions[-1]}</release>"
+        f"<versions>{body}</versions>"
         f"<lastUpdated>20240101000000</lastUpdated></versioning></metadata>"
     ).encode()
 
@@ -712,6 +713,10 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
         metadata = {
             "versions": ["4.12.0"],
             "lastUpdated": "20240101",
+            "published": [{
+                "authority": "published", "repository": server.MAVEN_CENTRAL_URL,
+                "latest": "4.12.0", "release": "4.12.0",
+            }],
             "_versionSources": {
                 "4.12.0": {
                     "resolvedFrom": {
