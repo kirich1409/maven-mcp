@@ -8,6 +8,7 @@ the GitHub API. This script does not upload and does not write refs.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -27,9 +28,13 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 REPO = "kirich1409/maven-mcp"
 PYPI_PROJECT_URL = "https://pypi.org/pypi/maven-mcp/{version}/json"
 
-SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
-TAG_NAME_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
+SHA_RE = re.compile(r"[0-9a-f]{40}")
+# GitHub, plugin manifests and the server use SemVer spelling. Python
+# distributions normalize a candidate to the PEP 440 spelling X.Y.ZrcN.
+_NUMBER = r"(?:0|[1-9][0-9]*)"
+VERSION_RE = re.compile(rf"({_NUMBER})\.({_NUMBER})\.({_NUMBER})(?:-RC([1-9][0-9]*))?")
+VersionKey = Tuple[int, int, int, bool, int]
+
 
 # Already published. noop may name them; nothing else may upload or move refs.
 FROZEN_SHAS = frozenset(
@@ -112,11 +117,26 @@ class PromotePlan:
     body: str
 
 
-def parse_version(text: str) -> Optional[Tuple[int, int, int]]:
-    if not VERSION_RE.match(text):
+def parse_version(text: str) -> Optional[VersionKey]:
+    match = VERSION_RE.fullmatch(text)
+    if not match:
         return None
-    major, minor, patch = text.split(".")
-    return (int(major), int(minor), int(patch))
+    major, minor, patch, rc = match.groups()
+    try:
+        # A final release sorts above every candidate of the same triple.
+        return int(major), int(minor), int(patch), rc is None, int(rc or 0)
+    except ValueError:
+        return None
+
+
+def distribution_version(version: str) -> str:
+    if parse_version(version) is None:
+        raise GuardError("version")
+    return version.replace("-RC", "rc")
+
+
+def is_candidate(version: str) -> bool:
+    return "-RC" in version and parse_version(version) is not None
 
 
 def version_greater(candidate: str, baseline: str) -> bool:
@@ -144,7 +164,11 @@ def project_version(text: str) -> str:
     found = re.search(r'(?m)^version\s*=\s*"([^"]+)"', block)
     if found is None:
         raise GuardError("pyproject-version")
-    return found.group(1)
+    value = found.group(1)
+    version = value.replace("rc", "-RC")
+    if parse_version(version) is None or value != distribution_version(version):
+        raise GuardError("pyproject-version")
+    return version
 
 
 def assert_release_build(text: str) -> None:
@@ -162,11 +186,10 @@ def assert_release_build(text: str) -> None:
     build = _table(text, "build-system")
     if build is None:
         raise GuardError("build-system")
-    requires = re.search(r"(?m)^requires\s*=\s*\[([^\]]*)\]", build)
-    if requires is None:
-        raise GuardError("build-system")
-    parts = [part.strip() for part in requires.group(1).split(",") if part.strip()]
-    if parts != ['"hatchling>=1.26.3"']:
+    # This project has a fixed, two-line build configuration. In particular
+    # do not accept a local backend-path or an alternate backend entry point.
+    lines = [line.strip() for line in build.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    if sorted(lines) != ['build-backend = "hatchling.build"', 'requires = ["hatchling>=1.26.3"]']:
         raise GuardError("build-system")
     if _hatch_build_has_hook(text):
         raise GuardError("build-hook")
@@ -363,7 +386,7 @@ def metadata_matches(body: object, version: str) -> bool:
     info = body.get("info")
     if not isinstance(info, dict):
         return False
-    if info.get("version") != version:
+    if parse_version(version) is None or info.get("version") != distribution_version(version):
         return False
     if info.get("license_expression") != "MIT":
         return False
@@ -446,7 +469,10 @@ def _is_noop(facts: ClassifyFacts) -> bool:
         json_gate_matches(facts.pypi_status, facts.pypi_body, facts.version)
         and facts.tag_object_sha == facts.sha
         and facts.release_exists
-        and facts.sha_is_ancestor_of_main
+        and (
+            facts.sha_is_ancestor_of_main
+            or (is_candidate(facts.version) and facts.main_is_ancestor_of_sha)
+        )
     )
 
 
@@ -567,11 +593,11 @@ def evaluate(spec: GuardSpec) -> GuardOutcome:
         return _fail("ref")
     if spec.github_repository != REPO:
         return _fail("repository")
-    if not SHA_RE.match(spec.sha):
+    if not SHA_RE.fullmatch(spec.sha):
         return _fail("sha")
     if spec.object_type != "commit":
         return _fail("sha-type")
-    if not VERSION_RE.match(spec.version):
+    if parse_version(spec.version) is None:
         return _fail("version")
     if not spec.main_ref_exists:
         return _fail("main-ref")
@@ -584,6 +610,8 @@ def evaluate(spec: GuardSpec) -> GuardOutcome:
     if not spec.check_versions_main_ok:
         return _fail("check-versions-main")
     try:
+        if project_version(spec.pyproject_text) != spec.version:
+            return _fail("pyproject-version")
         assert_release_build(spec.pyproject_text)
         checks = require_green_checks(spec.check_runs)
         klass = classify(spec.facts)
@@ -690,9 +718,9 @@ def select_vprev(
     is_ancestor_of_sha: Callable[[str], bool],
 ) -> Optional[str]:
     best_name: Optional[str] = None
-    best_version: Optional[Tuple[int, int, int]] = None
+    best_version: Optional[VersionKey] = None
     for tag in tags:
-        if not TAG_NAME_RE.match(tag.name):
+        if not tag.name.startswith("v"):
             continue
         parsed = parse_version(tag.name[1:])
         if parsed is None:
@@ -747,6 +775,8 @@ def promote_plan(
         raise GuardError("class")
     if sha in FROZEN_SHAS:
         raise GuardError("frozen-sha")
+    if parse_version(version) is None:
+        raise GuardError("version")
     tag_name = f"v{version}"
     if tag_name in FROZEN_TAGS:
         raise GuardError("frozen-tag")
@@ -754,7 +784,8 @@ def promote_plan(
         raise GuardError("not-ancestor")
     if tag_object_sha is not None and tag_object_sha != sha:
         raise GuardError("tag-moved")
-    main_action = "skip" if main_sha == sha else "update"
+    # Marketplace installs follow main and must stay on the last stable version.
+    main_action = "skip" if main_sha == sha or is_candidate(version) else "update"
     tag_action = "skip" if tag_object_sha == sha else "create"
     if release_exists:
         plan = PromotePlan(main=main_action, tag=tag_action, release="skip", body="")
@@ -826,7 +857,7 @@ def inspect_wheel(path: Path, version: str, readme: str, matrix: bytes, server: 
     paragraph = readme_prose(readme)
     if "Name: maven-mcp\n" not in metadata:
         raise GuardError("wheel-name")
-    if f"Version: {version}\n" not in metadata:
+    if f"Version: {distribution_version(version)}\n" not in metadata:
         raise GuardError("wheel-version")
     if "License-Expression: MIT\n" not in metadata:
         raise GuardError("wheel-license")
@@ -855,105 +886,17 @@ def sdist_version(path: Path) -> str:
     raise GuardError("sdist-version")
 
 
-# Relative names from `uv build --sdist` of this repository (tracked files
-# plus generated PKG-INFO). Anything else is not published.
-SDIST_MEMBERS = frozenset(
-    {
-        ".claude-plugin/marketplace.json",
-        ".github/workflows/base-is-develop.yml",
-        ".github/workflows/ci.yml",
-        ".github/workflows/live-canary.yml",
-        ".github/workflows/release.yml",
-        ".gitignore",
-        "AGENTS.md",
-        "CLAUDE.md",
-        "LICENSE",
-        "PKG-INFO",
-        "README.md",
-        "docs/configuration.md",
-        "plugin/.claude-plugin/plugin.json",
-        "plugin/.codex-plugin/plugin.json",
-        "plugin/.cursor-plugin/plugin.json",
-        "plugin/.mcp.json",
-        "plugin/hooks/cursor-hooks.json",
-        "plugin/hooks/hooks.json",
-        "plugin/hooks/post-edit-deps.sh",
-        "plugin/hooks/pre-edit-deps.sh",
-        "plugin/mcp.json",
-        "plugin/server/compat-matrices.json",
-        "plugin/server/server.py",
-        "plugin/skills/.gitignore",
-        "plugin/skills/audit-project-dependencies/SKILL.md",
-        "plugin/skills/catalog-entry/SKILL.md",
-        "plugin/skills/check-deps-vulnerabilities/SKILL.md",
-        "plugin/skills/check-deps/SKILL.md",
-        "plugin/skills/check-multiple-versions/SKILL.md",
-        "plugin/skills/check-version-compatibility/SKILL.md",
-        "plugin/skills/check-version-exists/SKILL.md",
-        "plugin/skills/compare-dependency-versions/SKILL.md",
-        "plugin/skills/dependency-changes/SKILL.md",
-        "plugin/skills/dependency-conflicts/SKILL.md",
-        "plugin/skills/dependency-health/SKILL.md",
-        "plugin/skills/dependency-license/SKILL.md",
-        "plugin/skills/dependency-vulnerabilities/SKILL.md",
-        "plugin/skills/eol-status/SKILL.md",
-        "plugin/skills/expand-bom/SKILL.md",
-        "plugin/skills/latest-version/SKILL.md",
-        "plugin/skills/license-compliance/SKILL.md",
-        "plugin/skills/scan-project-dependencies/SKILL.md",
-        "plugin/skills/search-artifacts/SKILL.md",
-        "plugin/skills/transitive-graph/SKILL.md",
-        "plugin/skills/upgrade-closure/SKILL.md",
-        "plugin/skills/vulnerability-paths/SKILL.md",
-        "pyproject.toml",
-        "scripts/check-versions.py",
-        "scripts/release_guard.py",
-        "tests/_helpers.py",
-        "tests/test_agent_plugin.py",
-        "tests/test_airgap.py",
-        "tests/test_base_is_develop.py",
-        "tests/test_bom.py",
-        "tests/test_catalog_entry.py",
-        "tests/test_changelog_providers.py",
-        "tests/test_compat.py",
-        "tests/test_credentials.py",
-        "tests/test_depsdev.py",
-        "tests/test_dispatch.py",
-        "tests/test_eol_status.py",
-        "tests/test_file_cache.py",
-        "tests/test_github.py",
-        "tests/test_gradle_resolve.py",
-        "tests/test_handlers.py",
-        "tests/test_hooks_json.py",
-        "tests/test_http.py",
-        "tests/test_http_transport.py",
-        "tests/test_license.py",
-        "tests/test_license_compliance.py",
-        "tests/test_live_canary.py",
-        "tests/test_map_parallel.py",
-        "tests/test_maven_search_osv.py",
-        "tests/test_mirrors.py",
-        "tests/test_output_schemas.py",
-        "tests/test_parsers.py",
-        "tests/test_post_edit_hook.py",
-        "tests/test_pre_edit_hook.py",
-        "tests/test_release_guard.py",
-        "tests/test_repo_discovery.py",
-        "tests/test_resolution.py",
-        "tests/test_search_backends.py",
-        "tests/test_smoke.py",
-        "tests/test_string_distance.py",
-        "tests/test_tls_proxy.py",
-        "tests/test_tools_schema.py",
-        "tests/test_upgrade_closure_depsdev.py",
-        "tests/test_upgrade_closure_diff.py",
-        "tests/test_upgrade_closure_gradle.py",
-        "tests/test_verify_coordinates.py",
-        "tests/test_version.py",
-        "tests/test_vulnerability_paths.py",
-        "tests/test_wheel.py",
-    }
-)
+# Match the explicit hatchling source distribution. New tests, workflows
+# and local build files cannot accidentally become part of a PyPI release.
+SDIST_MEMBERS = frozenset({
+    ".gitignore",
+    "LICENSE",
+    "PKG-INFO",
+    "README.md",
+    "pyproject.toml",
+    "plugin/server/compat-matrices.json",
+    "plugin/server/server.py",
+})
 
 
 def _require_sdist_members(path: Path) -> None:
@@ -1001,7 +944,7 @@ def _sdist_file(path: Path, suffix: str) -> bytes:
 
 def inspect_sdist(path: Path, version: str, matrix: bytes, server: bytes) -> None:
     _require_sdist_members(path)
-    if sdist_version(path) != version:
+    if sdist_version(path) != distribution_version(version):
         raise GuardError("sdist-version")
     if _sdist_file(path, "/plugin/server/server.py") != server:
         raise GuardError("sdist-server-bytes")
@@ -1015,6 +958,7 @@ def inspect_dist(
     readme: str,
     matrix: bytes,
     server: bytes,
+    pyproject: Optional[bytes] = None,
 ) -> None:
     wheels = sorted(dist.glob("*.whl"))
     sdists = sorted(dist.glob("*.tar.gz"))
@@ -1022,6 +966,26 @@ def inspect_dist(
         raise GuardError("dist-count")
     inspect_wheel(wheels[0], version, readme, matrix, server)
     inspect_sdist(sdists[0], version, matrix, server)
+    if pyproject is not None and _sdist_file(sdists[0], "/pyproject.toml") != pyproject:
+        raise GuardError("sdist-pyproject-bytes")
+
+
+def published_files_match(body: Optional[dict], dist: Path, version: str) -> bool:
+    """Match every existing file against the inspected build, even on repair."""
+    rows = _url_rows(body)
+    if not rows or not metadata_matches(body, version):
+        return False
+    prefix = "maven_mcp-" + distribution_version(version)
+    expected = {"bdist_wheel": prefix + "-py3-none-any.whl", "sdist": prefix + ".tar.gz"}
+    for row in rows:
+        name = expected.pop(row["packagetype"], None)
+        digests = row.get("digests")
+        if not name or row.get("filename") != name or not isinstance(digests, dict):
+            return False
+        path = dist / name
+        if not path.is_file() or digests.get("sha256") != hashlib.sha256(path.read_bytes()).hexdigest():
+            return False
+    return True
 
 
 def filenames_to_upload(
@@ -1084,6 +1048,7 @@ def poll_until_match(
     fetch: Callable[[], Tuple[int, Optional[dict]]],
     version: str,
     sleep: Callable[[int], None],
+    dist: Optional[Path] = None,
 ) -> bool:
     for delay in POLL_SLEEPS:
         sleep(delay)
@@ -1098,7 +1063,7 @@ def poll_until_match(
             file=sys.stderr,
         )
         if json_gate_matches(status, body, version):
-            return True
+            return dist is None or published_files_match(body, dist, version)
     return False
 
 
@@ -1157,19 +1122,19 @@ def peeled_commit_sha(ref_obj: dict, tag_obj: Optional[dict]) -> str:
     kind = obj.get("type")
     sha = obj.get("sha")
     if kind == "commit":
-        if not isinstance(sha, str) or not SHA_RE.match(sha):
+        if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
             raise GuardError("tag-ref")
         return sha
     if kind == "tag":
         if tag_obj is None:
-            if not isinstance(sha, str) or not SHA_RE.match(sha):
+            if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
                 raise GuardError("tag-ref")
             raise GuardError(f"fetch-tag-object:{sha}")
         inner = tag_obj.get("object")
         if not isinstance(inner, dict):
             raise GuardError("tag-object")
         commit = inner.get("sha")
-        if inner.get("type") != "commit" or not isinstance(commit, str) or not SHA_RE.match(commit):
+        if inner.get("type") != "commit" or not isinstance(commit, str) or not SHA_RE.fullmatch(commit):
             raise GuardError("tag-object")
         return commit
     raise GuardError("tag-ref")
@@ -1251,7 +1216,7 @@ def cmd_assert_build(args: argparse.Namespace) -> int:
 def cmd_classify(args: argparse.Namespace) -> int:
     repo = Path(args.repo)
     ref, repository, sha, version = _dispatch_env()
-    if not SHA_RE.match(sha):
+    if not SHA_RE.fullmatch(sha):
         print("reason: sha", file=sys.stderr)
         return 1
     try:
@@ -1356,6 +1321,7 @@ def cmd_inspect_dist(args: argparse.Namespace) -> int:
             Path(args.readme).read_text(encoding="utf-8"),
             Path(args.matrix).read_bytes(),
             Path(args.server).read_bytes(),
+            Path(args.pyproject).read_bytes(),
         )
     except GuardError as exc:
         print(f"reason: {exc.reason}", file=sys.stderr)
@@ -1372,6 +1338,11 @@ def cmd_upload_files(args: argparse.Namespace) -> int:
     names.extend(path.name for path in sorted(dist.glob("*.tar.gz")))
     try:
         body = _read_pypi_body(Path(args.pypi_body) if args.pypi_body else None, args.pypi_status)
+        if args.pypi_status == 200:
+            if not published_files_match(body, dist, args.version):
+                raise GuardError("pypi-files")
+        elif args.pypi_status != 404 or args.klass != "publish":
+            raise GuardError("pypi-status")
         chosen = filenames_to_upload(args.klass, names, args.pypi_status, body)
     except GuardError as exc:
         print(f"reason: {exc.reason}", file=sys.stderr)
@@ -1388,7 +1359,7 @@ def cmd_is_already_exists() -> int:
 
 
 def _fetch_pypi(version: str) -> Tuple[int, Optional[dict]]:
-    url = PYPI_PROJECT_URL.format(version=version)
+    url = PYPI_PROJECT_URL.format(version=distribution_version(version))
     request = urllib.request.Request(url, headers={"Accept": "application/json"})
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
@@ -1406,7 +1377,7 @@ def _fetch_pypi(version: str) -> Tuple[int, Optional[dict]]:
 
 
 def cmd_poll(args: argparse.Namespace) -> int:
-    matched = poll_until_match(lambda: _fetch_pypi(args.version), args.version, time.sleep)
+    matched = poll_until_match(lambda: _fetch_pypi(args.version), args.version, time.sleep, Path(args.dist))
     if not matched:
         print("reason: conflict", file=sys.stderr)
         return 1
@@ -1439,7 +1410,7 @@ def cmd_promote(args: argparse.Namespace) -> int:
     tag_sha = os.environ.get("TAG_OBJECT_SHA") or None
     release_exists = os.environ.get("RELEASE_EXISTS", "") == "true"
     try:
-        if not SHA_RE.match(sha) or not VERSION_RE.match(version):
+        if not SHA_RE.fullmatch(sha) or parse_version(version) is None:
             raise GuardError("inputs")
         state = read_git_state(repo, sha)
         remote = subprocess.run(
@@ -1507,6 +1478,7 @@ def build_parser() -> argparse.ArgumentParser:
     inspect.add_argument("--dist", required=True)
     inspect.add_argument("--version", required=True)
     inspect.add_argument("--readme", required=True)
+    inspect.add_argument("--pyproject", required=True)
     inspect.add_argument("--matrix", required=True)
     inspect.add_argument("--server", required=True)
 
@@ -1517,6 +1489,7 @@ def build_parser() -> argparse.ArgumentParser:
     upload = sub.add_parser("upload-files")
     upload.add_argument("--class", dest="klass", required=True)
     upload.add_argument("--dist", required=True)
+    upload.add_argument("--version", required=True)
     upload.add_argument("--pypi-status", type=int, required=True)
     upload.add_argument("--pypi-body")
 
@@ -1524,6 +1497,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     poll = sub.add_parser("poll")
     poll.add_argument("--version", required=True)
+    poll.add_argument("--dist", required=True)
 
     promote = sub.add_parser("promote")
     promote.add_argument("--repo", default=".")

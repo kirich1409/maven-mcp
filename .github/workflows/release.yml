@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       version:
-        description: "X.Y.Z already committed on sha"
+        description: "X.Y.Z or X.Y.Z-RC<N> already committed on sha"
         required: true
         type: string
 
@@ -41,11 +41,11 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if ! printf '%s' "$SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+          if ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "reason: sha" >&2
             exit 1
           fi
-          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}(-RC[1-9][0-9]*)?$ ]]; then
             echo "reason: version" >&2
             exit 1
           fi
@@ -75,7 +75,7 @@ jobs:
           SHA: ${{ inputs.sha }}
         run: |
           set -euo pipefail
-          if ! printf '%s' "$SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+          if ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "reason: sha" >&2
             exit 1
           fi
@@ -100,16 +100,17 @@ jobs:
       - name: Read PyPI, tag, and Release
         id: remote
         env:
+          GITHUB_TOKEN: ${{ github.token }}
           SHA: ${{ inputs.sha }}
           VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}(-RC[1-9][0-9]*)?$ ]]; then
             echo "reason: version" >&2
             exit 1
           fi
           pypi_status="$(curl -sS -o "${RUNNER_TEMP}/pypi.json" -w "%{http_code}" \
-            "https://pypi.org/pypi/maven-mcp/${VERSION}/json")" || {
+            "https://pypi.org/pypi/maven-mcp/${VERSION/-RC/rc}/json")" || {
             echo "reason: pypi-get" >&2
             exit 1
           }
@@ -127,7 +128,7 @@ jobs:
             peel_code=$?
             set -e
             if [ "$peel_code" -eq 2 ]; then
-              if ! printf '%s' "$tag_sha" | grep -Eq '^[0-9a-f]{40}$'; then
+              if ! [[ "$tag_sha" =~ ^[0-9a-f]{40}$ ]]; then
                 echo "reason: tag-ref" >&2
                 exit 1
               fi
@@ -206,7 +207,7 @@ jobs:
           SHA: ${{ inputs.sha }}
         run: |
           set -euo pipefail
-          if ! printf '%s' "$SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+          if ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "reason: sha" >&2
             exit 1
           fi
@@ -216,6 +217,7 @@ jobs:
           git show "$SHA:pyproject.toml" > "${RUNNER_TEMP}/pyproject.toml"
           python3 "${RUNNER_TEMP}/release_guard.py" assert-build --pyproject "${RUNNER_TEMP}/pyproject.toml"
           mkdir -p "${RUNNER_TEMP}/expected"
+          cp "${RUNNER_TEMP}/pyproject.toml" "${RUNNER_TEMP}/expected/pyproject.toml"
           git show "$SHA:README.md" > "${RUNNER_TEMP}/expected/README.md"
           git show "$SHA:plugin/server/compat-matrices.json" > "${RUNNER_TEMP}/expected/compat-matrices.json"
           git show "$SHA:plugin/server/server.py" > "${RUNNER_TEMP}/expected/server.py"
@@ -279,7 +281,7 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}(-RC[1-9][0-9]*)?$ ]]; then
             echo "reason: version" >&2
             exit 1
           fi
@@ -294,7 +296,7 @@ jobs:
             echo "reason: release-guard-missing" >&2
             exit 1
           fi
-          for blob in sources/README.md sources/compat-matrices.json sources/server.py; do
+          for blob in sources/pyproject.toml sources/README.md sources/compat-matrices.json sources/server.py; do
             if [ ! -f "$blob" ]; then
               echo "reason: release-sources-missing" >&2
               exit 1
@@ -306,6 +308,7 @@ jobs:
             python3 "$script" inspect-dist \
             --dist dist \
             --version "$VERSION" \
+            --pyproject sources/pyproject.toml \
             --readme sources/README.md \
             --matrix sources/compat-matrices.json \
             --server sources/server.py
@@ -314,12 +317,13 @@ jobs:
 
       - name: Publish or skip
         env:
-          UV_PUBLISH_TOKEN: ""
           CLASS: ${{ needs.guard.outputs.class }}
           VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+          # An empty token still selects password authentication in uv.
+          unset UV_PUBLISH_TOKEN UV_PUBLISH_USERNAME UV_PUBLISH_PASSWORD
+          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}(-RC[1-9][0-9]*)?$ ]]; then
             echo "reason: version" >&2
             exit 1
           fi
@@ -341,24 +345,30 @@ jobs:
               python3 "$script" "$@"
           }
           pypi_status="$(curl -sS -o "${RUNNER_TEMP}/pypi.json" -w "%{http_code}" \
-            "https://pypi.org/pypi/maven-mcp/${VERSION}/json")" || {
+            "https://pypi.org/pypi/maven-mcp/${VERSION/-RC/rc}/json")" || {
             echo "reason: pypi-get" >&2
             exit 1
           }
           run_guard upload-files \
             --class "$CLASS" \
             --dist dist \
+            --version "$VERSION" \
             --pypi-status "$pypi_status" \
             --pypi-body "${RUNNER_TEMP}/pypi.json" \
             > "${RUNNER_TEMP}/upload-files.txt"
           mapfile -t files < "${RUNNER_TEMP}/upload-files.txt"
-          if [ "${#files[@]}" -eq 0 ]; then
-            run_guard poll --version "$VERSION"
-            exit $?
-          fi
+          # Check the whole set before the first upload. Each call to uv
+          # groups only attestations explicitly included in its arguments.
+          for file in "${files[@]}"; do
+            if [ ! -s "${file}.publish.attestation" ]; then
+              echo "reason: missing-attestation" >&2
+              exit 1
+            fi
+          done
           for file in "${files[@]}"; do
             set +e
-            uv publish --trusted-publishing always "$file" >"${RUNNER_TEMP}/uv-publish.txt" 2>&1
+            uv publish --trusted-publishing always "$file" "${file}.publish.attestation" \
+              >"${RUNNER_TEMP}/uv-publish.txt" 2>&1
             code=$?
             set -e
             cat "${RUNNER_TEMP}/uv-publish.txt"
@@ -368,7 +378,7 @@ jobs:
               fi
             fi
           done
-          run_guard poll --version "$VERSION"
+          run_guard poll --version "$VERSION" --dist dist
 
   promote:
     needs: [guard, publish]
@@ -392,11 +402,11 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if ! printf '%s' "$SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+          if ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "reason: sha" >&2
             exit 1
           fi
-          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}(-RC[1-9][0-9]*)?$ ]]; then
             echo "reason: version" >&2
             exit 1
           fi
@@ -420,7 +430,7 @@ jobs:
           owner: kirich1409
           repositories: maven-mcp
 
-      - name: Fast-forward main, tag, and Release
+      - name: Promote stable releases on main, tag, and create the Release
         env:
           GH_TOKEN: ${{ steps.release-app.outputs.token }}
           SHA: ${{ inputs.sha }}
@@ -443,7 +453,7 @@ jobs:
             peel_code=$?
             set -e
             if [ "$peel_code" -eq 2 ]; then
-              if ! printf '%s' "$tag_sha" | grep -Eq '^[0-9a-f]{40}$'; then
+              if ! [[ "$tag_sha" =~ ^[0-9a-f]{40}$ ]]; then
                 echo "reason: tag-ref" >&2
                 exit 1
               fi
@@ -495,6 +505,14 @@ jobs:
             draft|published|skip) ;;
             *) echo "reason: promote-release" >&2; exit 1 ;;
           esac
+          release_flags=()
+          if [[ "$VERSION" == *-RC* ]]; then
+            if [ "$main_action" != "skip" ]; then
+              echo "reason: prerelease-main" >&2
+              exit 1
+            fi
+            release_flags=(-F prerelease=true -f make_latest=false)
+          fi
           main_now="$(git rev-parse refs/heads/main)"
           if [ "$main_action" = "update" ] && [ "$main_now" != "$SHA" ]; then
             gh api --method PATCH /repos/kirich1409/maven-mcp/git/refs/heads/main -f sha="$SHA"
@@ -518,5 +536,6 @@ jobs:
               -f target_commitish="$SHA" \
               -f name="maven-mcp ${VERSION}" \
               -F body=@"${RUNNER_TEMP}/release-body.md" \
-              -F draft="$draft"
+              -F draft="$draft" \
+              "${release_flags[@]}"
           fi

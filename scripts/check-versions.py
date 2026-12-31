@@ -48,7 +48,10 @@ def main() -> int:
     errors: list[str] = []
 
     version = plugin["version"]
-    if project_version != version:
+    if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:-RC[1-9][0-9]*)?", version):
+        errors.append("plugin version must be X.Y.Z or X.Y.Z-RC<N>")
+    # Wheel metadata and PyPI use PEP 440's canonical candidate version.
+    if project_version != version.replace("-RC", "rc"):
         errors.append(f"pyproject.toml version {project_version} != plugin.json {version}")
     if entry["version"] != version:
         errors.append(
@@ -83,7 +86,7 @@ def main() -> int:
     if len(sys.argv) == 2 and sys.argv[1] != version:
         errors.append(f"requested version {sys.argv[1]} != {version}")
     elif len(sys.argv) > 2:
-        errors.append("usage: scripts/check-versions.py [X.Y.Z]")
+        errors.append("usage: scripts/check-versions.py [X.Y.Z or X.Y.Z-RC<N>]")
 
     if errors:
         print("\n".join(errors), file=sys.stderr)

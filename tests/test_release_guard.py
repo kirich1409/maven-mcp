@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -121,7 +124,7 @@ def _spec(facts: rg.ClassifyFacts, **overrides: object) -> rg.GuardSpec:
         "sha_is_ancestor_of_develop": True,
         "check_versions_sha_ok": True,
         "check_versions_main_ok": True,
-        "pyproject_text": PYPROJECT,
+        "pyproject_text": PYPROJECT.replace("1.2.0", facts.version.replace("-RC", "rc")),
         "check_runs": _green_checks(),
         "facts": facts,
     }
@@ -403,6 +406,9 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(outcome.reason, "check-versions-sha")
 
     def test_build_policy_rejects_dependencies_and_other_backends(self) -> None:
+        for line in ('build-backend = "local.build"', 'build-backend = "hatchling.build"\nbackend-path = ["."]'):
+            changed = PYPROJECT.replace('build-backend = "hatchling.build"', line)
+            self.assertEqual(rg.evaluate(_spec(_facts(), pyproject_text=changed)).reason, "build-system")
         with_dep = PYPROJECT.replace("dependencies = []", 'dependencies = ["requests"]')
         outcome = rg.evaluate(_spec(_facts(), pyproject_text=with_dep))
         self.assertEqual(outcome.reason, "dependencies")
@@ -536,7 +542,7 @@ class CheckRunTest(unittest.TestCase):
 
 
 class VersionTest(unittest.TestCase):
-    def test_integer_triple_and_prerelease_rejection(self) -> None:
+    def test_integer_triple_and_unknown_suffix_rejection(self) -> None:
         self.assertTrue(rg.version_greater("1.10.0", "1.9.0"))
         self.assertTrue(rg.version_greater("2.0.0", "1.9.9"))
         self.assertFalse(rg.version_greater("1.2.3", "1.2.3"))
@@ -547,6 +553,125 @@ class VersionTest(unittest.TestCase):
         outcome = rg.evaluate(_spec(_facts(version="1.2.3-rc1")))
         self.assertEqual(outcome.reason, "version")
         self.assertIsNone(outcome.klass)
+
+
+    def test_rc_spelling_and_ordering(self) -> None:
+        self.assertTrue(rg.version_greater("2.0.0-RC1", "1.99.99"))
+        self.assertTrue(rg.version_greater("2.0.0-RC10", "2.0.0-RC2"))
+        self.assertTrue(rg.version_greater("2.0.0", "2.0.0-RC100"))
+        self.assertFalse(rg.version_greater("2.0.0-RC1", "2.0.0"))
+        self.assertFalse(rg.version_greater("2.0.0-RC1", "2.0.0-RC1"))
+        self.assertEqual(rg.distribution_version("2.0.0-RC1"), "2.0.0rc1")
+        self.assertEqual(rg.project_version(PYPROJECT.replace("1.2.0", "2.0.0rc1")), "2.0.0-RC1")
+        for bad in ("2.0.0-RC0", "2.0.0-RC01", "02.0.0", "2.00.0", "2.0.0-RC1\n", "2.0.0\n1.2.0"):
+            self.assertIsNone(rg.parse_version(bad), bad)
+            self.assertFalse(rg.evaluate(_spec(_facts(version=bad))).ok, bad)
+        with self.assertRaises(rg.GuardError):
+            rg.project_version(PYPROJECT.replace("1.2.0", "2.0.0-RC1"))
+
+    def test_candidate_checks_and_recovery(self) -> None:
+        version = "2.0.0-RC1"
+        fresh = _facts(version=version)
+        self.assertEqual(rg.evaluate(_spec(fresh)).klass, "publish")
+        self.assertEqual(rg.evaluate(_spec(fresh, pyproject_text=PYPROJECT)).reason, "pyproject-version")
+        self.assertFalse(rg.evaluate(_spec(fresh, github_ref="refs/heads/feature/example")).ok)
+        self.assertFalse(rg.evaluate(_spec(fresh, sha_is_ancestor_of_develop=False)).ok)
+        self.assertFalse(rg.evaluate(_spec(fresh, check_runs=[])).ok)
+        self.assertEqual(_class(_facts(version=version, main_is_ancestor_of_sha=False)), "conflict")
+        self.assertTrue(rg.json_gate_matches(200, _pypi("2.0.0rc1"), version))
+        for wrong in ("2.0.0", "2.0.0rc2", "2.0.0-RC1"):
+            self.assertFalse(rg.json_gate_matches(200, _pypi(wrong), version))
+        self.assertEqual(_class(_facts(
+            version=version, pypi_status=200, pypi_body=_pypi("2.0.0rc1"),
+            tag_object_sha=SHA, release_exists=True, sha_is_ancestor_of_main=False,
+        )), "noop")
+        self.assertEqual(_class(_facts(
+            version=version, pypi_status=200, pypi_body=_pypi("2.0.0rc1"),
+            tag_object_sha=OTHER, release_exists=True,
+        )), "conflict")
+        self.assertEqual(_class(_facts(
+            version=version, pypi_status=200, pypi_body=_pypi("2.0.0rc1"),
+        )), "repair-github")
+
+    def test_repair_and_poll_require_the_exact_inspected_files(self) -> None:
+        version = "2.0.0-RC1"
+        body = _pypi("2.0.0rc1")
+        with tempfile.TemporaryDirectory() as tmp, redirect_stderr(io.StringIO()):
+            dist = Path(tmp)
+            for row, suffix in zip(body["urls"], ("-py3-none-any.whl", ".tar.gz")):
+                row["filename"] = "maven_mcp-2.0.0rc1" + suffix
+                data = row["filename"].encode()
+                (dist / row["filename"]).write_bytes(data)
+                row["digests"] = {"sha256": hashlib.sha256(data).hexdigest()}
+            args = argparse.Namespace(
+                klass="repair-github", dist=tmp, pypi_status=200,
+                pypi_body=str(dist / "pypi.json"), version=version,
+            )
+            Path(args.pypi_body).write_text(json.dumps(body), encoding="utf-8")
+            self.assertEqual(rg.cmd_upload_files(args), 0)
+            self.assertTrue(rg.poll_until_match(lambda: (200, body), version, lambda _: None, dist))
+            partial = {**body, "urls": body["urls"][:1]}
+            self.assertTrue(rg.published_files_match(partial, dist, version))
+            row = body["urls"][0]
+            row["filename"] = "other.whl"
+            self.assertFalse(rg.published_files_match(partial, dist, version))
+            row["filename"] = "maven_mcp-2.0.0rc1-py3-none-any.whl"
+            row["digests"]["sha256"] = "0" * 64
+            Path(args.pypi_body).write_text(json.dumps(body), encoding="utf-8")
+            self.assertEqual(rg.cmd_upload_files(args), 1)
+            self.assertFalse(rg.poll_until_match(lambda: (200, body), version, lambda _: None, dist))
+            args.klass = "missing-file"
+            Path(args.pypi_body).write_text(json.dumps(partial), encoding="utf-8")
+            self.assertEqual(rg.cmd_upload_files(args), 1)
+            args.pypi_status = 503
+            self.assertEqual(rg.cmd_upload_files(args), 1)
+
+    def test_candidate_tags_sort_before_stable(self) -> None:
+        tags = [rg.TagRef(name, SHA) for name in ("v2.0.0-RC2", "v2.0.0-RC10", "v1.1.0")]
+        self.assertEqual(rg.select_vprev(tags, lambda _s: True), "v2.0.0-RC10")
+        self.assertEqual(rg.select_vprev([*tags, rg.TagRef("v2.0.0", SHA)], lambda _s: True), "v2.0.0")
+
+    def test_candidate_build_matches_the_checked_sources(self) -> None:
+        # Run the real backend in a scratch tree, including a file outside
+        # the allowlist. Never build an earlier published version here.
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp)
+            for name in (".gitignore", "LICENSE", "README.md", "plugin/server/server.py",
+                         "plugin/server/compat-matrices.json"):
+                (tree / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / name, tree / name)
+            pyproject = re.sub(
+                r'(?m)^version = "[^"]+"', 'version = "8.9.0rc4"',
+                (ROOT / "pyproject.toml").read_text(encoding="utf-8"),
+            ).encode()
+            (tree / "pyproject.toml").write_bytes(pyproject)
+            (tree / "unknown.py").write_text("unrelated", encoding="utf-8")
+            subprocess.run(
+                [sys.executable, "-m", "hatchling", "build"], cwd=tree,
+                check=True, capture_output=True,
+            )
+            args = (
+                tree / "dist", "8.9.0-RC4", (tree / "README.md").read_text(encoding="utf-8"),
+                (tree / "plugin/server/compat-matrices.json").read_bytes(),
+                (tree / "plugin/server/server.py").read_bytes(),
+            )
+            rg.inspect_dist(*args, pyproject=pyproject)
+            with self.assertRaises(rg.GuardError) as caught:
+                rg.inspect_dist(*args, pyproject=pyproject + b"# changed")
+            self.assertEqual(caught.exception.reason, "sdist-pyproject-bytes")
+
+    def test_candidate_metadata_is_canonical_in_both_archives(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp)
+            _make_wheel(dist / "candidate.whl", version="2.0.0rc1")
+            _make_sdist(dist / "candidate.tar.gz", version="2.0.0rc1")
+            args = ("Hello release wheel.", b"matrix-bytes", b"print('ok')\n")
+            rg.inspect_dist(dist, "2.0.0-RC1", *args)
+            with self.assertRaises(rg.GuardError):
+                rg.inspect_dist(dist, "2.0.0", *args)
+            _make_sdist(dist / "candidate.tar.gz", version="2.0.0")
+            with self.assertRaises(rg.GuardError):
+                rg.inspect_dist(dist, "2.0.0-RC1", *args)
 
 
 class VprevTest(unittest.TestCase):
@@ -719,6 +844,14 @@ class PromoteTest(unittest.TestCase):
         with self.assertRaises(rg.GuardError) as caught:
             self._plan(klass="noop")
         self.assertEqual(caught.exception.reason, "noop")
+
+    def test_candidate_skips_marketplace_promotion(self) -> None:
+        plan = self._plan(version="2.0.0-RC1", notes_text="Preview.\n")
+        self.assertEqual((plan.main, plan.tag, plan.release), ("skip", "create", "published"))
+        with self.assertRaises(rg.GuardError):
+            self._plan(version="2.0.0-RC1", main_is_ancestor_of_sha=False)
+        with self.assertRaises(rg.GuardError):
+            self._plan(version="2.0.0-RC1", tag_object_sha=OTHER)
 
     def test_publish_plan_does_not_force_or_delete(self) -> None:
         plan = self._plan(notes_text="Notes only.\n", vprev="v1.1.0")
@@ -894,8 +1027,11 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertIn("needs: [guard, publish]", text)
         self.assertIn("name: pypi", text)
         self.assertIn("url: https://pypi.org/p/maven-mcp", text)
-        self.assertIn('UV_PUBLISH_TOKEN: ""', text)
-        self.assertIn("uv publish --trusted-publishing always", text)
+        self.assertNotIn("UV_PUBLISH_TOKEN:", text)
+        self.assertIn("unset UV_PUBLISH_TOKEN UV_PUBLISH_USERNAME UV_PUBLISH_PASSWORD", text)
+        self.assertIn('uv publish --trusted-publishing always "$file" "${file}.publish.attestation"', text)
+        self.assertLess(text.index("reason: missing-attestation"), text.index("uv publish --trusted-publishing"))
+        self.assertIn('run_guard poll --version "$VERSION" --dist dist', text)
         self.assertIn("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", text)
         self.assertIn("astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9", text)
         self.assertIn("enable-cache: false", text)
@@ -923,6 +1059,7 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertNotIn('-f body="@', text)
         self.assertIn("name: release-guard", text)
         self.assertIn("name: release-sources", text)
+        self.assertIn("--pyproject sources/pyproject.toml", text)
         self.assertIn("release-listed", text)
         self.assertIn("--paginate", text)
         self.assertIn("--slurp", text)
@@ -935,6 +1072,23 @@ class WorkflowContractTest(unittest.TestCase):
         )
         self.assertNotIn(FROZEN_V110, text)
         self.assertNotIn(FROZEN_V100, text)
+
+    def test_workflow_candidate_checks_match_python_and_never_promote_main(self) -> None:
+        workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        checks = [line.strip() for line in workflow.splitlines() if 'if ! [[ "$VERSION" =~' in line]
+        self.assertEqual(len(checks), 5)
+        self.assertEqual(len(set(checks)), 1)
+        for version in ("2.0.0", "2.0.0-RC1", "2.1.0-RC10", "2.0.0-RC0", "2.0.0rc1", "1.1.0\n2.0.0"):
+            proc = subprocess.run(
+                ["bash", "-c", checks[0] + " exit 1; fi"],
+                env={**os.environ, "VERSION": version}, check=False,
+            )
+            self.assertEqual(proc.returncode == 0, rg.parse_version(version) is not None, version)
+        self.assertIn("release_flags=(-F prerelease=true -f make_latest=false)", workflow)
+        self.assertIn('"${release_flags[@]}"', workflow)
+        self.assertIn("GITHUB_TOKEN: ${{ github.token }}", workflow)
+        self.assertLess(workflow.index("reason: prerelease-main"), workflow.index("gh api --method PATCH"))
+        self.assertEqual(workflow.count("maven-mcp/${VERSION/-RC/rc}/json"), 2)
 
     def test_release_tag_present_includes_drafts_and_pages(self) -> None:
         tag = "v1.2.0"
