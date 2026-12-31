@@ -79,6 +79,24 @@ class RelocationObservationsTest(unittest.TestCase):
             line=line, includePrereleases=prereleases,
         )
 
+    def test_relocation_uses_only_project_properties_and_the_original_pin(self):
+        self.metadata("lib", ["1"])
+        self.pom("lib", """
+            <profiles><profile><properties><to>other</to></properties></profile></profiles>
+            <properties><suffix>core</suffix><to>${project.artifactId}-${suffix}</to></properties>
+            <distributionManagement><relocation><groupId>${project.groupId}</groupId>
+            <artifactId>${to}</artifactId><version>${pom.version}</version>
+            </relocation></distributionManagement>""")
+        self.assertEqual(self.latest("lib")["relocatedTo"], gav("lib-core"))
+        self.assertEqual(len(self.urls), 2)
+
+    def test_unknown_or_cyclic_properties_do_not_guess_a_new_name(self):
+        self.metadata("lib", ["1"])
+        for name in ("${unknown}", "${loop}"):
+            with self.subTest(name=name):
+                self.pom("lib", "<properties><loop>" + "${loop}" * 4 + "</loop></properties>" + moved(name))
+                self.assertEqual(self.latest("lib")["relocatedTo"], gav(name))
+
     def test_skill_chain_repeats_the_requested_policy_in_separate_calls(self):
         # Replay the skill's calls. Each server response ends on the queried
         # coordinate, even when the target has a different newest version.

@@ -40,6 +40,9 @@ that sets only `groupId` to `org.new` yields this observation.
   and `candidates` describe the original artifact. Comparison and audit inspect
   the current pin. A changelog observation belongs to `toVersion`. Health uses
   the inspected `version`, which can differ from `latestVersion`.
+- The server expands local POM properties and the project's own coordinates in
+  relocation fields. If a target still contains a property expression such as
+  `${new.name}`, report the unresolved target and stop before another lookup.
 - In a batch, look on the matching row. A marker and its implementation can
   relocate independently. Health puts the latter on `resolvedImplementation`.
   A relocated BOM can appear on `managedBy` without changing the managed library.

@@ -56,7 +56,9 @@ The user provides `groupId:artifactId`, for example:
 1. Show the original coordinate and its `relocatedTo`. Its existence, repository,
    published tags and candidates describe the original stub. Do not propose adding
    the old coordinate. A target version in the POM may just repeat the original pin.
-2. Follow the chain one hop at a time. Call `get_latest_version` separately with
+2. Stop if the target contains an unresolved Maven property such as `${new.name}`.
+   Report the stub and the missing value. Never send an expression as a coordinate.
+   Otherwise follow the chain one hop at a time. Call `get_latest_version` separately with
    the target `groupId` and `artifactId`. Keep the same `projectPath`, requested
    `line` and `includePrereleases` at every hop, including their defaults.
    Never substitute the version copied from the stub for the result of that call.

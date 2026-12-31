@@ -3533,10 +3533,22 @@ def _interpolate_pom_props(value: Optional[str], props: Dict[str, str]) -> Optio
         if "${" not in result:
             break
 
-        def _repl(m: re.Match) -> str:
-            return props.get(m.group(1), m.group(0))
+        # Bound intermediate substitutions as well as the number of passes.
+        # A cyclic property can insert several new references on every pass.
+        remaining = 65536 - len(result)
 
-        new = re.sub(r"\$\{([^}]+)\}", _repl, result)
+        def _repl(m: re.Match) -> str:
+            nonlocal remaining
+            replacement = props.get(m.group(1), m.group(0))
+            remaining -= max(0, len(replacement) - len(m.group(0)))
+            if remaining < 0:
+                raise ValueError("POM property expansion limit")
+            return replacement
+
+        try:
+            new = re.sub(r"\$\{([^}]+)\}", _repl, result)
+        except ValueError:
+            return value
         if new == result:
             break
         result = new
@@ -10687,18 +10699,29 @@ def extract_relocation_from_pom(
     that shades dependencies but never relocates its own coordinates."""
     if "<relocation" not in pom_xml:
         return None
-    distribution = _maven_project_sections(pom_xml).get("distributionManagement")
+    sections = _maven_project_sections(pom_xml)
+    distribution = sections.get("distributionManagement")
     if not distribution:
         return None
     block = dict(_maven_children(distribution)).get("relocation")
     if block is None:
         return None
     fields = dict(_maven_children(block))
-    return {
-        "groupId": fields.get("groupId", "").strip() or group_id,
-        "artifactId": fields.get("artifactId", "").strip() or artifact_id,
-        "version": fields.get("version", "").strip() or version,
-    }
+    original = {"groupId": group_id, "artifactId": artifact_id, "version": version}
+    # Interpolate this POM's direct properties only. A plugin, inactive
+    # profile, environment variable or another project cannot supply them.
+    props = {key: val.strip() for key, val in _maven_children(sections.get("properties", ""))}
+    for key, val in original.items():
+        for prefix in ("", "project.", "pom."):
+            props[prefix + key] = val
+    target = {}
+    for key, default in original.items():
+        explicit = fields.get(key, "").strip()
+        resolved = _interpolate_pom_props(explicit, props)
+        # Keep unresolved expressions visible, without partially expanding
+        # cyclic ones or silently substituting another coordinate.
+        target[key] = resolved if resolved and "${" not in resolved else explicit or default
+    return target
 
 
 def _gradle_plugin_marker_plugin_id(group_id: str, artifact_id: str) -> Optional[str]:
