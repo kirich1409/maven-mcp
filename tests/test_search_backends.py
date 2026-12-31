@@ -125,6 +125,7 @@ class ParseGavQueryTest(unittest.TestCase):
     def test_keyword_and_solr_field_not_gav(self):
         self.assertEqual(server._parse_gav_query("ktor"), (None, None))
         self.assertEqual(server._parse_gav_query("g:io.ktor"), (None, None))
+        self.assertEqual(server._parse_gav_query("g:a:1"), ("g", "a"))
 
 
 class NexusSearchTest(unittest.TestCase):
@@ -292,6 +293,14 @@ class IndexPageTest(unittest.TestCase):
         self.assertTrue(limited["truncated"])
         self.assertEqual(len(calls), 1)
         self.assertEqual(limited["results"], out["results"][:1])
+
+    def test_central_zero_progress_with_more_hits_is_truncated(self):
+        page = {"response": {"docs": [], "numFound": 2}}
+        out, calls = self._search("central", [(200, _json(page))])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(out["results"], [])
+        self.assertTrue(out["truncated"])
+        self.assertNotIn("capabilityUnavailable", out)
 
     def test_nexus_continuation_is_opaque_and_counts_unique_coordinates(self):
         first = {"group": "g", "name": "a", "version": "0.9-RC1", "versionCount": 12}

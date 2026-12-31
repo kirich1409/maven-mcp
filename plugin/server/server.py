@@ -11953,7 +11953,9 @@ def _search_index(
     hits: List[Dict] = []
     result: Dict[str, Any] = {"results": hits, "searchBackend": backend, "truncated": False}
     seen: Set[Tuple[str, str]] = set()
-    cursors: Set[str] = set()
+    # Solr's implicit first page is offset zero. An empty page with a
+    # positive numFound must stop as truncated instead of repeating it.
+    cursors: Set[str] = {"0"} if backend == "central" else set()
     cursor = ""
     while True:
         cursors.add(cursor)
@@ -12021,8 +12023,7 @@ def _central_search(
         end = int(cursor or 0) + len(docs)
         total = response.get("numFound")
         more = type(total) is int and end < total
-        # A partial response that cannot advance must not repeat start=0.
-        return rows, str(end) if more and docs else ""
+        return rows, str(end) if more else ""
 
     return _search_index("central", limit, fetch, parse, single_page=single_page)
 
@@ -12260,7 +12261,7 @@ def _parse_gav_query(query: str) -> Tuple[Optional[str], Optional[str]]:
     parts = [part.strip() for part in query.split(":")]
     if len(parts) not in (2, 3) or not all(parts):
         return None, None
-    if len(parts[0]) == 1 and parts[0].isalpha():
+    if len(parts) == 2 and len(parts[0]) == 1 and parts[0].isalpha():
         return None, None
     return parts[0], parts[1]
 
