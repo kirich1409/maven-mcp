@@ -25,7 +25,11 @@ version-freshness or vulnerability checking.
    versions came from actual Gradle resolution (BOM/platform/constraints applied), not
    regex-guessed. A Maven-only project (no `gradlew`) is parsed from `pom.xml` directly.
 
-2. Present the inventory grouped by `source.kind` (`catalog-library` / `catalog-plugin` /
+   For Maven, state that the inventory covers project dependencies and excludes plugin
+   classpaths. If `mavenIssues` is present, give each `path` and `reason`. Profile activation
+   depends on the Maven invocation. Do not describe a partial scan as a complete inventory.
+
+2. Present the inventory grouped by `sourceKind` (`catalog-library` / `catalog-plugin` /
    `module-direct` / `plugins-dsl` / `buildscript-classpath` / `gradle-resolved`), each with
    its declared/resolved version, module, and configuration.
 

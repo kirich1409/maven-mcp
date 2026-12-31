@@ -44,7 +44,9 @@ Returns `groupId`, `artifactId`, `version`, and `existenceStatus`: `exists`, `ab
 
 Goal: the dependencies the project declares.
 
-Returns `buildSystem`, `dependencies[]` (`groupId`, `artifactId`, `version`, where it is used), and `deadRepositoryHints`. A version here is the pin in the build, not a version the server suggests.
+Returns `buildSystem`, `dependencies[]` (`groupId`, `artifactId`, `version`, where it is used), and `deadRepositoryHints`. A version here is the pin in the build. A declaration without a literal or resolved version can have `version: null`.
+
+Maven scan and audit read application dependencies from `project/dependencies`. Plugin and plugin-management classpaths are outside that inventory. The scanner skips declarations inside profiles because it cannot determine the active profile set for a specific Maven invocation. When a POM contains profiles, both tools return `partial: true` and `mavenIssues[]`. Each issue gives a project-relative `path` and a `reason`. These diagnostics survive `onlyIssues` filtering.
 
 ### `audit_project_dependencies`
 

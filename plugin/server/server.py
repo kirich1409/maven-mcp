@@ -13390,31 +13390,83 @@ def _parse_settings_catalogs(content: str) -> List[Dict]:
     return results
 
 
-def _parse_maven_deps(content: str) -> List[Dict]:
-    """Parse regular Maven dependencies (not dependencyManagement).
+# Only direct children are in scope. A plugin's configuration can contain
+# arbitrary tags, including entire nested dependencies or management blocks.
+_MAVEN_TAG = re.compile(
+    r"""<(/?)([\w:.-]+)(?:\s(?:[^<>"']|"[^"]*"|'[^']*')*)?/?>"""
+)
 
-    Strips `<dependencyManagement>` blocks first so managed pins / import BOMs
-    are not returned as ordinary deps (#286). Bare `<dependency>` snippets
-    (unit-test fixtures without a wrapping `<project>`) still parse.
-    """
-    xml = _strip_xml_comments(content)
-    xml = re.sub(
-        r"<dependencyManagement>[\s\S]*?</dependencyManagement>", "", xml
+
+def _maven_children(xml: str) -> List[Tuple[str, str]]:
+    """Return immediate (element name, inner text/XML) pairs in file order."""
+    children: List[Tuple[str, str]] = []
+    stack: List[Tuple[str, int]] = []
+    for tag in _MAVEN_TAG.finditer(xml):
+        closing, name = tag.groups()
+        if closing:
+            if not stack or stack[-1][0] != name:
+                # Do not let an unbalanced nested block escape into its parent.
+                break
+            _, start = stack.pop()
+            if not stack:
+                children.append((name, xml[start:tag.start()]))
+        elif tag.group().endswith("/>"):
+            if not stack:
+                children.append((name, ""))
+        else:
+            stack.append((name, tag.end()))
+    return children
+
+
+def _maven_project_sections(content: str) -> Dict[str, str]:
+    """Scope a POM to project children, also accepting standalone snippets."""
+    xml = re.sub(r"<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>", "", _strip_xml_comments(content))
+    top = _maven_children(xml)
+    if len(top) == 1 and top[0][0] == "project":
+        return dict(_maven_children(top[0][1]))
+    sections = dict(top)
+    # Accept both the surrounding container and bare declarations, but
+    # never look through a plugin, profile or other wrapper for them.
+    for item in ("dependency", "module"):
+        if item in sections:
+            container = "dependencies" if item == "dependency" else "modules"
+            sections[container] = "".join(
+                f"<{item}>{body}</{item}>" for name, body in top if name == item
+            )
+    return sections
+
+
+def _parse_maven_deps(content: str) -> List[Dict]:
+    """Read only project/dependencies/dependency declarations."""
+    return _maven_dependencies(_maven_project_sections(content))
+
+
+def _maven_management_xml(sections: Dict[str, str]) -> str:
+    """Keep only the project fields used by the BOM and parent readers."""
+    return "".join(
+        f"<{tag}>{sections[tag]}</{tag}>"
+        for tag in ("groupId", "artifactId", "version", "parent", "properties", "dependencyManagement")
+        if tag in sections
     )
+
+
+def _maven_dependencies(sections: Dict[str, str]) -> List[Dict]:
     deps = []
-    for m in re.finditer(r"<dependency>([\s\S]*?)</dependency>", xml):
-        block = m.group(1)
-        gid_m = _extract_tag(block, "groupId")
-        aid_m = _extract_tag(block, "artifactId")
+    for name, block in _maven_children(sections.get("dependencies", "")):
+        if name != "dependency":
+            continue
+        fields = dict(_maven_children(block))
+        gid_m = fields.get("groupId")
+        aid_m = fields.get("artifactId")
         if not gid_m or not aid_m:
             continue
         group_id = gid_m.strip()
         artifact_id = aid_m.strip()
-        ver_m = _extract_tag(block, "version")
+        ver_m = fields.get("version")
         version = ver_m.strip() if ver_m else None
         if version and version.startswith("${"):
             version = None
-        scope_m = _extract_tag(block, "scope")
+        scope_m = fields.get("scope")
         scope = scope_m.strip() if scope_m else "compile"
         configuration = SCOPE_TO_CONFIG.get(scope, "implementation")
         deps.append({
@@ -13427,10 +13479,11 @@ def _parse_maven_deps(content: str) -> List[Dict]:
 
 
 def _parse_maven_modules(content: str) -> List[str]:
-    modules = []
-    for m in re.finditer(r"<module>([^<]+)</module>", content):
-        modules.append(m.group(1).strip())
-    return modules
+    sections = _maven_project_sections(content)
+    return [
+        body.strip() for name, body in _maven_children(sections.get("modules", ""))
+        if name == "module" and body.strip()
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -14309,13 +14362,20 @@ def _scan_maven_recursive(
     acc: List[Dict],
     depth: int,
     managed_pins: Optional[List[Dict]] = None,
+    issues: Optional[List[Dict]] = None,
 ) -> None:
     pom_path = os.path.join(module_path, "pom.xml")
     if not os.path.exists(pom_path):
         return
     with open(pom_path, "r", encoding="utf-8", errors="replace") as f:
         content = f.read()
-    for dep in _parse_maven_deps(content):
+    sections = _maven_project_sections(content)
+    if issues is not None and sections.get("profiles", "").strip():
+        issues.append({
+            "path": f"{label}/pom.xml" if label else "pom.xml",
+            "reason": "Profile activation was not evaluated. Profile declarations were skipped.",
+        })
+    for dep in _maven_dependencies(sections):
         acc.append({
             "groupId": dep["groupId"],
             "artifactId": dep["artifactId"],
@@ -14324,7 +14384,7 @@ def _scan_maven_recursive(
             "usages": [{"module": label, "configuration": dep["configuration"]}],
         })
     # Import-scope BOMs → platform-tagged deps; non-import pins → managedPins (#286).
-    for entry in parse_dependency_management(content):
+    for entry in parse_dependency_management(_maven_management_xml(sections)):
         if entry["isImportBom"] and entry.get("version"):
             acc.append({
                 "groupId": entry["groupId"],
@@ -14348,7 +14408,7 @@ def _scan_maven_recursive(
         child_path = os.path.join(module_path, sub)
         child_label = sub if label is None else f"{label}/{sub}"
         _scan_maven_recursive(
-            child_path, child_label, acc, depth + 1, managed_pins
+            child_path, child_label, acc, depth + 1, managed_pins, issues
         )
 
 
@@ -15976,6 +16036,7 @@ def scan_project(project_root: str) -> Dict:
     dependencies: List[Dict] = []
     dead_repo_hints: List[Dict] = []
     managed_pins: List[Dict] = []
+    maven_issues: List[Dict] = []
 
     if build_system == "gradle":
         gradlew = _find_gradle_wrapper(project_root)
@@ -16018,15 +16079,19 @@ def scan_project(project_root: str) -> Dict:
 
     elif build_system == "maven":
         _scan_maven_recursive(
-            project_root, None, dependencies, 0, managed_pins
+            project_root, None, dependencies, 0, managed_pins, maven_issues
         )
 
-    return {
+    result = {
         "buildSystem": build_system,
         "dependencies": dependencies,
         "deadRepositoryHints": dead_repo_hints,
         "managedPins": managed_pins,
     }
+    if maven_issues:
+        result["partial"] = True
+        result["mavenIssues"] = maven_issues
+    return result
 
 
 def _source_file_path(source: Dict) -> str:
@@ -16085,6 +16150,8 @@ def flatten_scan_result(scan: Dict) -> Dict:
         result["notes"] = scan["notes"]
     if scan.get("gradleErrors"):
         result["gradleErrors"] = scan["gradleErrors"]
+    if scan.get("mavenIssues"):
+        result["mavenIssues"] = scan["mavenIssues"]
     if scan.get("partial"):
         result["partial"] = scan["partial"]
     return result
@@ -17202,6 +17269,8 @@ def handle_audit_project_dependencies(args: Dict) -> Any:
     # with neither gradleErrors nor a deadline stays byte-for-byte unchanged.
     if scan.get("gradleErrors"):
         out["gradleErrors"] = list(scan["gradleErrors"])
+    if scan.get("mavenIssues"):
+        out["mavenIssues"] = scan["mavenIssues"]
     if scan.get("partial"):
         out["partial"] = True
     if resolution_failed:
@@ -17695,6 +17764,17 @@ _REPOSITORY_ERROR_SCHEMA: Dict[str, Any] = {
     "required": ["url", "message"],
 }
 _WARNINGS_SCHEMA: Dict[str, Any] = {"type": "array", "items": {"type": "string"}}
+_MAVEN_ISSUES_SCHEMA: Dict[str, Any] = {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "Path relative to the project root."},
+            "reason": {"type": "string"},
+        },
+        "required": ["path", "reason"],
+    },
+}
 # Per-vulnerability shape built by `_vuln_info_from_osv` — shared by
 # get_dependency_vulnerabilities and get_vulnerability_paths.
 _VULN_ITEM_SCHEMA: Dict[str, Any] = {
@@ -18001,7 +18081,7 @@ TOOLS = [
                         "properties": {
                             "groupId": {"type": "string"},
                             "artifactId": {"type": "string"},
-                            "version": {"type": "string"},
+                            "version": {"type": ["string", "null"]},
                             "configuration": {"type": "string"},
                             "module": {"type": ["string", "null"]},
                             "source": {"type": "string"},
@@ -18014,6 +18094,8 @@ TOOLS = [
                     },
                 },
                 "deadRepositoryHints": {"type": "array", "items": {"type": "object"}},
+                "partial": {"type": "boolean"},
+                "mavenIssues": _MAVEN_ISSUES_SCHEMA,
             },
             "required": ["buildSystem", "dependencies", "deadRepositoryHints"],
         },
@@ -18592,6 +18674,8 @@ TOOLS = [
                         ],
                     },
                 },
+                "partial": {"type": "boolean"},
+                "mavenIssues": _MAVEN_ISSUES_SCHEMA,
                 "summary": {
                     "type": "object",
                     "properties": {
