@@ -6,6 +6,8 @@ on:
 
 jobs:
   python-tests:
+    permissions:
+      contents: read
     # Ubuntu 26.04 has no setup-python build for the supported Python 3.9 job.
     runs-on: ubuntu-24.04
     strategy:
@@ -14,6 +16,8 @@ jobs:
         python-version: ["3.9", "3.13"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
@@ -25,6 +29,35 @@ jobs:
       - run: python -m compileall plugin/server
       - name: Shellcheck hooks
         run: shellcheck plugin/hooks/*.sh
+      # Make the tested candidate installable before PyPI approval. This
+      # job has no deployment environment, publishing or tag-writing step.
+      - name: Package a test build for a release candidate
+        id: candidate
+        if: github.event_name == 'push' && github.ref == 'refs/heads/develop' && matrix.python-version == '3.13'
+        run: |
+          set -euo pipefail
+          version="$(jq -er .version plugin/.claude-plugin/plugin.json)"
+          if [[ "$version" != *-RC* ]]; then
+            exit 0
+          fi
+          python3 scripts/check-versions.py "$version"
+          python3 -m hatchling build
+          python3 scripts/release_guard.py inspect-dist --dist dist --version "$version" \
+            --pyproject pyproject.toml --readme README.md \
+            --server plugin/server/server.py --matrix plugin/server/compat-matrices.json
+          git archive --format=zip --prefix="maven-mcp-${version}/" \
+            --output="dist/maven-mcp-${version}-source.zip" HEAD
+          git rev-parse HEAD > dist/COMMIT
+          (cd dist && sha256sum ./*.whl ./*.tar.gz ./*.zip COMMIT > SHA256SUMS)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Save the inspected candidate for testing
+        if: steps.candidate.outputs.version != ''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: maven-mcp-${{ steps.candidate.outputs.version }}-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
 
   ruff:
     runs-on: ubuntu-latest
