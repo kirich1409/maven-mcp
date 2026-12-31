@@ -2,6 +2,7 @@
 
 import unittest
 import unittest.mock
+from pathlib import Path
 
 from _helpers import server, temp_project
 from test_output_schemas import validate_against_schema
@@ -21,6 +22,14 @@ def _dependencies(*deps):
 
 def _management(*deps):
     return "<dependencyManagement>" + _dependencies(*deps) + "</dependencyManagement>"
+
+
+def _modules(*names):
+    return "<modules>" + "".join(f"<module>{n}</module>" for n in names) + "</modules>"
+
+
+def _project(*parts):
+    return "<project>" + "".join(parts) + "</project>"
 
 
 def _scan_and_audit(root, *, only_issues=False):
@@ -94,3 +103,105 @@ class MavenScopeTest(unittest.TestCase):
         pair = _dependency("1") + _dependency("2")
         for content in (pair, _dependencies(pair)):
             self.assertEqual([d["version"] for d in server._parse_maven_deps(content)], ["1", "2"])
+
+
+class MavenReactorTest(unittest.TestCase):
+    def test_commented_and_duplicate_modules_are_not_skipped_work(self):
+        body = "<!-- <module>old</module> --><module>app</module>"
+        self.assertEqual(server._parse_maven_modules(body), ["app"])
+        pom = _project(
+            "<modules>" + body + "<module>./app</module>"
+            "<module>app/../app</module><module>app/pom.xml</module></modules>"
+        )
+        files = {
+            "pom.xml": pom,
+            "app/pom.xml": _project(_dependencies(_dependency("1.0"))),
+            "old/pom.xml": _project(_dependencies(_dependency("2.0"))),
+        }
+        with temp_project(files) as root, unittest.mock.patch.object(
+            server, "_read_pom_file", wraps=server._read_pom_file
+        ) as read:
+            scan = server.handle_scan_project_dependencies({"projectPath": root})
+        self.assertNotIn("partial", scan)
+        self.assertNotIn("mavenIssues", scan)
+        self.assertEqual([d["module"] for d in scan["dependencies"]], ["app"])
+        self.assertEqual(read.call_count, 2)
+
+    def test_missing_pom_cycle_and_malformed_sibling_preserve_successful_rows(self):
+        files = {
+            "pom.xml": _project(_modules("missing", "a", "empty", "broken", "app")),
+            "a/pom.xml": _project(_modules("..")),
+            "empty/pom.xml": "",
+            "broken/pom.xml": "<project><modules>",
+            "app/pom.xml": _project(_dependencies(_dependency("1.0"))),
+        }
+        with temp_project(files) as root:
+            scan, audit = _scan_and_audit(root)
+            _, filtered = _scan_and_audit(root, only_issues=True)
+        for result in (scan, audit, filtered):
+            self.assertTrue(result["partial"])
+            issues = {i["path"]: i["reason"] for i in result["mavenIssues"]}
+            self.assertEqual(len(issues), 4)
+            self.assertIn("Missing", issues["missing/pom.xml"])
+            self.assertIn("Cycle", issues["pom.xml"])
+            self.assertIn("Empty", issues["empty/pom.xml"])
+            self.assertIn("parse", issues["broken/pom.xml"])
+        for result in (scan, audit):
+            self.assertEqual([d["module"] for d in result["dependencies"]], ["app"])
+        self.assertEqual(filtered["summary"]["total"], 1)
+
+    def test_depth_limit_only_reports_omitted_children(self):
+        files = {
+            "pom.xml": _project(_modules("leaf")),
+            "leaf/pom.xml": _project(_dependencies(_dependency("1.0"))),
+        }
+        with unittest.mock.patch.object(server, "MAX_MODULE_DEPTH", 1):
+            with temp_project(files) as root:
+                for out in _scan_and_audit(root):
+                    self.assertNotIn("partial", out)
+                    self.assertEqual(len(out["dependencies"]), 1)
+            files["leaf/pom.xml"] = _project(_modules("child"))
+            files["leaf/child/pom.xml"] = _project(_dependencies(_dependency("1.0")))
+            with temp_project(files) as root:
+                for out in _scan_and_audit(root):
+                    self.assertTrue(out["partial"])
+                    self.assertEqual(out["mavenIssues"][0]["path"], "leaf/child/pom.xml")
+                    self.assertIn("depth limit", out["mavenIssues"][0]["reason"])
+                    self.assertFalse(out["dependencies"])
+
+    def test_shorter_route_can_reach_an_earlier_depth_cutoff(self):
+        files = {
+            "pom.xml": _project(_modules("top", "shared")),
+            "top/pom.xml": _project(_modules("../shared")),
+            "shared/pom.xml": _project(_modules("child")),
+            "shared/child/pom.xml": _project(_dependencies(_dependency("1.0"))),
+        }
+        with temp_project(files) as root, unittest.mock.patch.object(
+            server, "MAX_MODULE_DEPTH", 2
+        ), unittest.mock.patch.object(server, "_read_pom_file", wraps=server._read_pom_file) as read:
+            scan = server.handle_scan_project_dependencies({"projectPath": root})
+        self.assertNotIn("partial", scan)
+        self.assertEqual([d["module"] for d in scan["dependencies"]], ["shared/child"])
+        self.assertEqual(read.call_count, 4)
+
+    def test_directory_aliases_are_canonical_and_external_targets_are_not_read(self):
+        files = {
+            "repo/pom.xml": _project(_modules("app", "alias", "linked", "../outside")),
+            "repo/app/pom.xml": _project(_dependencies(_dependency("1.0"))),
+            "outside/pom.xml": _project(_dependencies(_dependency("2.0"))),
+        }
+        with temp_project(files) as root:
+            project = Path(root) / "repo"
+            try:
+                (project / "alias").symlink_to("app", target_is_directory=True)
+                (project / "linked").symlink_to("../outside", target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"Symlinks unavailable ({exc})")
+            with unittest.mock.patch.object(server, "_read_pom_file", wraps=server._read_pom_file) as read:
+                scan = server.handle_scan_project_dependencies({"projectPath": str(project)})
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual([d["module"] for d in scan["dependencies"]], ["app"])
+        self.assertTrue(scan["partial"])
+        self.assertEqual({i["path"] for i in scan["mavenIssues"]}, {
+            "linked/pom.xml", "../outside/pom.xml",
+        })
