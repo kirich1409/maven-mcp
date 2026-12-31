@@ -1091,10 +1091,8 @@ class TestMaliciousFlag(unittest.TestCase):
         self.assertFalse(vulns[1]["malicious"])
         self.assertEqual(vulns[1]["severity"], "HIGH")
 
-    def test_query_osv_batch_missing_id_is_not_malicious(self):
-        # An empty "id" (never actually omitted by OSV -- id is always present
-        # on a real querybatch entry) must not be misread as malicious. Empty
-        # id also skips hydration (nothing to GET).
+    def test_query_osv_batch_missing_id_is_unverified(self):
+        # A missing ID cannot identify a valid advisory or a clean result.
         batch = json.dumps({"results": [{"vulns": [
             {"id": "", "modified": "2024-01-01T00:00:00Z"},
         ]}]}).encode()
@@ -1105,7 +1103,8 @@ class TestMaliciousFlag(unittest.TestCase):
                 {"groupId": "com.example", "artifactId": "lib", "version": "1.0.0"},
             ])
         self.assertEqual(m.call_count, 1)  # POST only
-        self.assertFalse(results[0]["vulnerabilities"][0]["malicious"])
+        self.assertEqual(results[0]["vulnerabilities"], [])
+        self.assertEqual(results[0]["capabilityUnavailable"], "invalid_response")
 
     def test_get_dependency_vulnerabilities_surfaces_malicious_unchanged(self):
         # handle_get_dependency_vulnerabilities consumes query_osv_batch output

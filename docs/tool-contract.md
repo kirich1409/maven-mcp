@@ -78,13 +78,17 @@ Returns `fromVersion`, `toVersion`, and `changes[]`. `changes` lists every publi
 
 Goal: known advisories for the pinned versions the caller names. A coordinate without a version is not queried.
 
-Returns `results[]` with `version`, `vulnerabilities[]`, and `vulnerabilityCount`. An empty list means OSV returned no advisory. It does not mean the coordinate is safe. When at least one advisory exists, `safeUpgrade` is the highest fixed version already present in those advisories, with `fixesAllKnown`. The model verifies it. The server does not pick it from the catalog. `capabilityUnavailable` means the check did not run.
+Returns `results[]` with `version`, `vulnerabilities[]`, and `vulnerabilityCount`. An empty list is evidence of no known advisory only for a row without `capabilityUnavailable`. OSV cannot guarantee safety.
+
+OSV must return exactly one result per input. Both `{}` and `{"vulns":[]}` are complete empty results. A malformed, short or oversized response sets `capabilityUnavailable: "invalid_response"` on the entire affected batch. Other batches keep their answers in input order. `offline` and `unreachable` indicate missing provider access. A row with `truncated` retains first-page findings but may have more. The top-level capability reports the first affected row. Check each row separately.
+
+When at least one advisory exists, `safeUpgrade` is the highest fixed version already present in those advisories, with `fixesAllKnown`. The model verifies it. The server does not pick it from the catalog.
 
 ### `get_vulnerability_paths`
 
 Goal: the path from one root GAV to each vulnerable transitive the POM graph can see.
 
-Returns `vulnerabilityPaths[]` (`vulnerableNode`, `path`, `vulnerabilities`). An empty list means none were found on the walked graph. `partial: true` means the walk or the advisory check stopped short.
+Returns `vulnerabilityPaths[]` (`vulnerableNode`, `path`, `vulnerabilities`). An empty list with complete coverage means none were found on the walked graph. `partial: true` means the walk or the advisory check stopped short.
 
 ### `get_transitive_graph`
 
@@ -102,7 +106,7 @@ Returns `managed[]` of `groupId`, `artifactId`, `version`. Import BOMs are expan
 
 Goal: what changes in the resolved graph if the caller applies the named `fromVersion` → `toVersion` pairs.
 
-Returns the closure diff for those pairs. The model chooses `toVersion` before this call. The result is not a safety verdict.
+Returns the closure diff for those pairs. The model chooses `toVersion` before this call. The result is not a safety verdict. An unverified before or after version cannot establish that an advisory appeared or was fixed.
 
 ### `get_aar_sdk_requirements`
 

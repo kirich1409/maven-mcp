@@ -33,7 +33,7 @@ severity/summary from a raw OSV querybatch response while the MCP tool works.
 
 ## Step 2 — Build the report
 
-Filter to dependencies with non-empty vulnerabilities.
+List dependencies with `capabilityUnavailable` separately as unverified. Keep any known findings, including first-page findings on a `truncated` row. A failed batch does not invalidate successful siblings.
 
 Sort: CRITICAL → HIGH → MEDIUM → LOW → unknown, then lexicographic by
 `groupId:artifactId`.
@@ -49,7 +49,7 @@ Link advisories as `https://osv.dev/vulnerability/{id}`.
 `Total: N findings across M packages (X critical, Y high, Z medium, W low).`
 `Scanned: K dependencies total. Test configurations excluded.`
 
-**If none:**
+**If there are no findings and all requested queries completed**
 > No known vulnerabilities found in production dependencies. (Scanned K dependencies. Test configurations were excluded.)
 
 Then stop — no remediation prompt.
