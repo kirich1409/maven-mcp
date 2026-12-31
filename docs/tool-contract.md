@@ -14,9 +14,17 @@ An invalid call returns JSON-RPC error `-32602`. The message names the first fai
 
 ## Reading a result
 
-A missing field was not computed. `capabilityUnavailable`, `partial: true`, and `existenceStatus: unknown` mean the check stopped short. The model does not treat that result as clean, and does not treat an empty list beside those fields as "nothing found". `repositoryErrors` and `warnings`, when present, stay in the report. `resolvedFrom.viaPublicFallback: true` means the selected listing came from a public fallback.
+A missing field was not computed. `capabilityUnavailable`, `partial: true`, and `existenceStatus: unknown` mean the check stopped short. The model does not treat that result as clean, and does not treat an empty list beside those fields as "nothing found". `repositoryErrors` and `warnings`, when present, stay in the report. `resolvedFrom.viaPublicFallback: true` identifies the automatic inquiry described below.
 
 ## Version lookup
+
+### Source and build route
+
+Each inquiry checks the eligible declarations in scope first, then [one trusted public repository](configuration.md#which-repositories-are-queried). The same host can be declared explicitly. Duplicate URLs are queried once. The server never adds repositories to the build.
+
+Every version selected from a listing carries `source.repository`, the first redacted repository URL listing that exact version, and `source.alsoFoundIn`, an ordered array of all later matches. These fields also appear on individual `availableLines` and `candidates` rows. The single-version `resolvedFrom` record still gives the URL, scope and `viaPublicFallback` flag. For license rows `versionSource` holds the repository evidence because `source` already names the license provider. Audit keeps the build-file `source` on the dependency and version sources on its candidates.
+
+`connectable: true` means a declared route is known for the coordinate. `connectsThrough` gives the first declared repository listing that version, or the first declaration returning metadata for this coordinate when only the public listing has it. A stale proxy may still need to fetch the version. A 404, a filtered declaration or a failed request alone proves no route. When no declaration returned usable metadata, including a lookup outside a project, `connectable` is false and `connectsThrough` is omitted. Keep showing the version and ask the user before any build edit.
 
 ### Repository tags and partial results
 
@@ -39,7 +47,9 @@ Version tools select lines and compute candidates from the union of the `<versio
 
 Look up one coordinate without a current pin. Optional `line` defaults to `release`. Optional boolean `includePrereleases` defaults to false. The default selects the newest bare stable or equivalent release alias. Opting in includes known prereleases in version order on the release line. Datestamps are excluded.
 
-The response includes `groupId`, `artifactId`, normalized `line`, `allVersionsCount` before filtering and `availableLines`. This array lists one newest eligible `{line, version}` per line in alphabetical line order under the same prerelease policy. Use the returned names for selection. Only a match on the requested line sets `latestVersion`. Only known classes set `stability`. Missing lines never fall back to another line. Repository provenance and relocation refer to the selected version.
+The response includes `groupId`, `artifactId`, normalized `line` and a coordinate-level `status`. When every queried repository returned 404, `status` is `absent`. When none supplied usable metadata and coverage was incomplete, `status` is `unknown` with an `error`. Both omit `allVersionsCount`, `availableLines` and `latestVersion`.
+
+With `status: exists` the response includes `allVersionsCount` before filtering and `availableLines`. This array lists one newest eligible version per line in alphabetical line order under the same prerelease policy. An empty array means the responding repositories supplied no eligible version. Only a match on the requested line sets `latestVersion`. Only known classes set `stability`. Missing lines never fall back to another line. Repository provenance and relocation refer to the selected version.
 
 The tool rejects `stabilityFilter` and does not return `candidates`.
 
@@ -57,9 +67,9 @@ Input `currentVersion` is required. Returns `results[]` and does not return a ro
 
 ### `check_version_exists`
 
-Goal: whether one exact version is in a repository the project resolves.
+Check whether any queried repository lists the exact version, then inspect the declared build route separately.
 
-Returns `groupId`, `artifactId`, `version`, and `existenceStatus`: `exists`, `absent`, or `unknown`. `exists: true` only when `existenceStatus` is `exists`. `unknown` means the lookup could not prove absence. The model does not treat `unknown` as a miss or as clean. `stability` describes that exact version when it was found. `relocatedTo` is present only when the POM of that version carries a relocation.
+Returns `groupId`, `artifactId`, `version`, and `existenceStatus`: `exists`, `absent`, or `unknown`. A hit sets `exists: true`. A complete miss sets `exists: false`. An incomplete miss omits `exists` and includes `error`. `unknown` means the lookup could not prove absence. The model does not treat `unknown` as a miss or as clean. `stability` describes that exact version when it was found. `relocatedTo` is present only when the POM of that version carries a relocation.
 
 ## Project facts
 
@@ -191,4 +201,4 @@ The server follows index pages until it has `limit` hits (default 10, range 1–
 
 Goal: whether a coordinate exists, and whether an absent name is close to a real one.
 
-Returns `existenceStatus` `exists`, `absent`, or `unknown`. `likelyHallucination: true` only for `absent` with a close candidate. `suggestions[]` are candidates to verify, not replacements. `typosquatRisk` on an existing coordinate is a heuristic, not a verdict. `unknown` is not clean. `stability`, when present, is the class of the newest bare stable and is not a version to pin.
+`existenceStatus` (`exists`, `absent` or `unknown`) describes the group and artifact. When a version is supplied, `gavExists` checks that exact listing and is omitted for incomplete misses. On a hit, `repository` and `source` describe the version. Without a version, `repository` identifies the first responding repository. Closed mode skips optional public search probes. `likelyHallucination: true` only for `absent` with a close candidate. `suggestions[]` are candidates to verify, not replacements. `typosquatRisk` on an existing coordinate is a heuristic, not a verdict. `unknown` is not clean. `stability`, when present, is the class of the newest bare stable and is not a version to pin.

@@ -25,14 +25,17 @@ resolvable repository.
    - optional `projectPath` when the user is inside a project (uses declared repos)
 
 3. Present the result:
-   - `exists: true` — show `stability` and `repository` (which repo answered), and
-     `relocatedTo` when present (the artifact was relocated via a Maven
-     `<distributionManagement>` POM — tell the user the new coordinates).
+   - `exists: true` confirms the listing. Show `stability` when present,
+     `source.repository` and any `source.alsoFoundIn`. Keep `repositoryErrors`
+     and `warnings` visible. Mention `connectsThrough` separately. Its listing
+     can lag behind the public repository. If `connectable: false`, ask the
+     user before editing the build. Never add a repository.
+     If `relocatedTo` is present, tell the user the new coordinates.
    - `exists: false` means the version was not in the metadata. Do not guess a
      cause. Offer `/latest-version` to check what *is* available, or
      `/search-artifacts` if the artifact name itself may be wrong. Keep those
      offers on this branch only.
-   - `existenceStatus` unknown means the check did not run (`exists` is omitted).
+   - `existenceStatus` unknown means the check did not run to completion (`exists` is omitted).
      Report the `error` field. Do not say the version was not found, and do not
      offer another tool as if this check had found it missing.
 

@@ -32,6 +32,7 @@ hand.
    - Candidate table from `dependencies[]` (`currentVersion`, `currentLine`, `candidates`), grouped by
      `source.kind` like `/check-deps` does. Follow that skill's naming rule. The server does not choose a version. Vulnerability and license fields describe the pin.
    - Show conflicting `published` tags per `repository`. Apply the naming rule to `candidates` only. Call out `repositoryErrors` and `warnings`. Empty candidates with a failed repository leave the update check incomplete.
+   - Keep candidate `source.repository` and `source.alsoFoundIn` separate from the dependency’s build-file `source`. Mention `connectsThrough` if it differs. When `connectable: false`, keep the version visible and ask before any build edit. Never add a repository.
    - Vulnerabilities section for any entry with non-empty `vulnerabilities[]`, sorted by
      severity; call out `malicious: true` findings first.
    - When `includeLicenses` was set, a `licenses` section (`summary.byCategory`,

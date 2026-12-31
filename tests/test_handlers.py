@@ -24,6 +24,7 @@ import unittest.mock
 import urllib.error
 
 from _helpers import (
+    ANDROID_REPOSITORIES,
     http_error,
     mock_gradle_resolve,
     mock_urlopen,
@@ -86,9 +87,13 @@ class TestGetLatestVersion(unittest.TestCase):
         versions = ["33.0-jre", "34.0-android", "32.0-jre"]
         default = self._latest(versions)
         self.assertNotIn("latestVersion", default)
+        provenance = {
+            "source": {"repository": server.MAVEN_CENTRAL_URL, "alsoFoundIn": []},
+            "connectable": False,
+        }
         self.assertEqual(default["availableLines"], [
-            {"line": "android", "version": "34.0-android"},
-            {"line": "jre", "version": "33.0-jre"},
+            {"line": "android", "version": "34.0-android", **provenance},
+            {"line": "jre", "version": "33.0-jre", **provenance},
         ])
         selected = self._latest(versions, line="JRE")
         self.assertEqual(selected["latestVersion"], "33.0-jre")
@@ -156,7 +161,7 @@ class TestCheckVersionExists(unittest.TestCase):
             })
         self.assertTrue(out["exists"])
         self.assertEqual(out["repository"], "Maven Central")
-        self.assertNotIn("existenceStatus", out)
+        self.assertEqual(out["existenceStatus"], "exists")
         self.assertNotIn("error", out)
 
     def test_version_absent(self):
@@ -166,7 +171,7 @@ class TestCheckVersionExists(unittest.TestCase):
             })
         self.assertFalse(out["exists"])
         self.assertNotIn("repository", out)
-        self.assertNotIn("existenceStatus", out)
+        self.assertEqual(out["existenceStatus"], "absent")
         self.assertNotIn("error", out)
 
 
@@ -201,7 +206,7 @@ def _assert_definitive(test, response, exists):
     test.assertNotIn("isError", result)
     payload = result["structuredContent"]
     test.assertIs(payload["exists"], exists)
-    test.assertNotIn("existenceStatus", payload)
+    test.assertEqual(payload["existenceStatus"], "exists" if exists else "absent")
     test.assertNotIn("error", payload)
     return payload
 
@@ -271,10 +276,12 @@ class TestCheckVersionExistsUnverifiable(unittest.TestCase):
                 "} }"
             ),
         }
-        with temp_project(files) as root, unittest.mock.patch("urllib.request.urlopen") as opened:
+        with temp_project(files) as root, unittest.mock.patch.dict(
+            os.environ, {"MAVEN_MCP_OFFLINE": "1"},
+        ), unittest.mock.patch("urllib.request.urlopen") as opened:
             response = _dispatch_check_version(self._args(root, group_id="com.google.guava", artifact_id="guava"))
         opened.assert_not_called()
-        _assert_unknown(self, response, "content/group filtering")
+        _assert_unknown(self, response, "no queryable repositories")
 
     def test_omitting_200_does_not_hide_sibling_401(self):
         # androidx.core: Google Maven, then Maven Central.
@@ -282,7 +289,7 @@ class TestCheckVersionExistsUnverifiable(unittest.TestCase):
             http_error(server.GOOGLE_MAVEN_URL, 401, "no"),
             (200, _meta(["1.0.0"])),
         ]
-        with temp_project({}) as root, unittest.mock.patch(
+        with temp_project(ANDROID_REPOSITORIES) as root, unittest.mock.patch(
             "urllib.request.urlopen", side_effect=mock_urlopen(responses)
         ) as opened:
             response = _dispatch_check_version(self._args(root, group_id="androidx.core", artifact_id="core-ktx"))
@@ -294,7 +301,7 @@ class TestCheckVersionExistsUnverifiable(unittest.TestCase):
             http_error(server.GOOGLE_MAVEN_URL, 401, "no"),
             http_error(server.MAVEN_CENTRAL_URL, 404, "missing"),
         ]
-        with temp_project({}) as root, unittest.mock.patch(
+        with temp_project(ANDROID_REPOSITORIES) as root, unittest.mock.patch(
             "urllib.request.urlopen", side_effect=mock_urlopen(responses)
         ):
             response = _dispatch_check_version(self._args(root, group_id="androidx.core", artifact_id="core-ktx"))
@@ -336,7 +343,7 @@ class TestCheckVersionExistsUnverifiable(unittest.TestCase):
         )
         pom_misses = [http_error("u", 404, "no pom"), http_error("u", 404, "no pom")]
         for label, metadata in cases:
-            with self.subTest(label=label), temp_project({}) as root, \
+            with self.subTest(label=label), temp_project(ANDROID_REPOSITORIES) as root, \
                     unittest.mock.patch(
                         "urllib.request.urlopen",
                         side_effect=mock_urlopen(metadata + pom_misses),
@@ -355,7 +362,7 @@ class TestCheckVersionExistsUnverifiable(unittest.TestCase):
             http_error("u", 404, "no pom"),
             http_error("u", 404, "no pom"),
         ]
-        with temp_project({}) as root, unittest.mock.patch(
+        with temp_project(ANDROID_REPOSITORIES) as root, unittest.mock.patch(
             "urllib.request.urlopen", side_effect=mock_urlopen(responses)
         ):
             response = _dispatch_check_version(
@@ -1367,13 +1374,9 @@ class TestAuditProjectDependencies(unittest.TestCase):
             ]}]}],
             "references": [{"type": "ADVISORY", "url": "https://advisory/z"}],
         }
-        # scan (local) -> fetch_metadata queries EVERY repo in the plugin-scope
-        # public fallback and merges (Gradle Plugin Portal, then Maven Central:
-        # 2 calls) -> resolve marker pom (first-hit, Gradle Plugin Portal: 1
-        # call) -> OSV POST (1) -> GET /v1/vulns/{id} (1).
+        # Portal metadata, relocation POM, implementation POM, then OSV POST and GET.
         responses = [
             (200, _meta(["1.0.0"])),
-            http_error("https://repo1.maven.org/...", 404, "Not Found"),
             (200, marker_pom),
             (200, marker_pom),
             (200, batch),

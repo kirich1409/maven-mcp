@@ -7,9 +7,8 @@ project-aware resolution layer added for #310 (custom/private repos) and #311
 Network is mocked by patching ``urllib.request.urlopen``; build files are written
 into a real ``TemporaryDirectory`` (via ``temp_project``) and a
 ``ResolutionContext`` is built from that path with ``build_resolution_context``,
-so the discovery + routing path is exercised end-to-end. Each test is
-falsifiable: it asserts which repo URLs reach urlopen (and, for #310, that Maven
-Central is ABSENT) or the exact merged version set / raised message.
+so the discovery and routing path is exercised end-to-end. Assertions cover
+query order, the merged version set, and diagnostics when no repository answers.
 """
 
 import http.client
@@ -49,20 +48,19 @@ def _urls(mock):
 # T-4 — project-first routing & fallback policy
 # ---------------------------------------------------------------------------
 class TestProjectFirstRouting(unittest.TestCase):
-    def test_310_custom_repo_queried_and_central_absent(self):
-        # #310: a project declaring a custom maven{url} repo routes there and
-        # Maven Central is NEVER queried.
+    def test_custom_repo_queried_before_central(self):
         files = {"settings.gradle.kts": _settings('maven { url = uri("%s") }' % CUSTOM_URL)}
         with temp_project(files) as root:
             ctx = server.build_resolution_context({"projectPath": root})
         with unittest.mock.patch(
-            "urllib.request.urlopen", side_effect=mock_urlopen([(200, _meta(["1.0.0"]))])
+            "urllib.request.urlopen", side_effect=mock_urlopen([(200, _meta(["1.0.0"])), http_error(server.MAVEN_CENTRAL_URL, 404)])
         ) as m:
             result = server.fetch_metadata("com.acme", "lib", ctx)
         self.assertEqual(result["versions"], ["1.0.0"])
         urls = _urls(m)
-        self.assertTrue(any(u.startswith(CUSTOM_URL) for u in urls))
-        self.assertFalse(any(u.startswith(server.MAVEN_CENTRAL_URL) for u in urls))
+        self.assertEqual(len(urls), 2)
+        self.assertTrue(urls[0].startswith(CUSTOM_URL))
+        self.assertTrue(urls[1].startswith(server.MAVEN_CENTRAL_URL))
 
     def test_no_regression_mavenCentral_declared_resolves(self):
         # A project declaring mavenCentral() still resolves via Central.
@@ -120,7 +118,7 @@ class TestProjectFirstRouting(unittest.TestCase):
         with temp_project(files) as root:
             ctx = server.build_resolution_context({"projectPath": root})
         repos = server._repos_for("com.acme", "com.acme.gradle.plugin", ctx)
-        self.assertEqual([r["url"] for r in repos], [PLUGIN_URL])
+        self.assertEqual([r["url"] for r in repos], [PLUGIN_URL, server.GRADLE_PLUGIN_PORTAL_URL])
         self.assertEqual(repos[0]["scope"], "plugin")
         self.assertFalse(repos[0]["is_public_fallback"])
 
@@ -209,7 +207,7 @@ class TestContentGroupFiltering(unittest.TestCase):
         with temp_project(files) as root:
             ctx = server.build_resolution_context({"projectPath": root})
         repos = server._repos_for("com.github.foo", "somelib", ctx)
-        self.assertEqual([r["url"] for r in repos], [self.JITPACK_URL])
+        self.assertEqual([r["url"] for r in repos], [self.JITPACK_URL, server.MAVEN_CENTRAL_URL])
 
     def test_non_matching_group_excludes_the_filtered_repo(self):
         # Core false-availability fix: a repo scoped to com.github.foo must NOT
@@ -221,7 +219,7 @@ class TestContentGroupFiltering(unittest.TestCase):
         with temp_project(files) as root:
             ctx = server.build_resolution_context({"projectPath": root})
         repos = server._repos_for("com.google.guava", "guava", ctx)
-        self.assertEqual(repos, [])
+        self.assertEqual([r["url"] for r in repos], [server.MAVEN_CENTRAL_URL])
 
     def test_non_matching_group_fetch_metadata_never_queries_filtered_repo(self):
         files = {"settings.gradle.kts": _settings(
@@ -229,14 +227,13 @@ class TestContentGroupFiltering(unittest.TestCase):
         )}
         with temp_project(files) as root:
             ctx = server.build_resolution_context({"projectPath": root})
-        with unittest.mock.patch("urllib.request.urlopen") as m:
-            with self.assertRaises(ValueError) as cm:
-                server.fetch_metadata("com.google.guava", "guava", ctx)
-        m.assert_not_called()
-        # The error message must not degrade to the confusing "...: None"
-        # (there is no per-repo last_err to fall back on when _repos_for
-        # itself returns an empty list) — assert an explicit reason instead.
-        self.assertIn("content/group filtering", str(cm.exception))
+        with unittest.mock.patch(
+            "urllib.request.urlopen", side_effect=mock_urlopen([(200, _meta(["1.0.0"]))]),
+        ) as m:
+            metadata = server.fetch_metadata("com.google.guava", "guava", ctx)
+        self.assertEqual(metadata["versions"], ["1.0.0"])
+        self.assertEqual(m.call_count, 1)
+        self.assertTrue(_urls(m)[0].startswith(server.MAVEN_CENTRAL_URL))
 
     def test_include_group_by_regex_matches_prefix_family(self):
         files = {"settings.gradle.kts": _settings(
@@ -246,9 +243,9 @@ class TestContentGroupFiltering(unittest.TestCase):
         with temp_project(files) as root:
             ctx = server.build_resolution_context({"projectPath": root})
         matching = server._repos_for("com.github.anyuser", "anylib", ctx)
-        self.assertEqual([r["url"] for r in matching], [self.JITPACK_URL])
+        self.assertEqual([r["url"] for r in matching], [self.JITPACK_URL, server.MAVEN_CENTRAL_URL])
         non_matching = server._repos_for("com.other", "lib", ctx)
-        self.assertEqual(non_matching, [])
+        self.assertEqual([r["url"] for r in non_matching], [server.MAVEN_CENTRAL_URL])
 
     def test_include_group_by_regex_kotlin_double_backslash_form_matches(self):
         # Regression for the idiomatic on-disk Kotlin/Groovy form (doubled
@@ -261,7 +258,7 @@ class TestContentGroupFiltering(unittest.TestCase):
         with temp_project(files) as root:
             ctx = server.build_resolution_context({"projectPath": root})
         matching = server._repos_for("com.github.anyuser", "anylib", ctx)
-        self.assertEqual([r["url"] for r in matching], [self.JITPACK_URL])
+        self.assertEqual([r["url"] for r in matching], [self.JITPACK_URL, server.MAVEN_CENTRAL_URL])
 
     def test_exclusive_content_shorthand_behaves_like_content_filter(self):
         body = (
@@ -274,9 +271,10 @@ class TestContentGroupFiltering(unittest.TestCase):
             ctx = server.build_resolution_context({"projectPath": root})
         self.assertEqual(
             [r["url"] for r in server._repos_for("com.github.foo", "lib", ctx)],
-            [self.JITPACK_URL],
+            [self.JITPACK_URL, server.MAVEN_CENTRAL_URL],
         )
-        self.assertEqual(server._repos_for("com.google.guava", "guava", ctx), [])
+        public = server._repos_for("com.google.guava", "guava", ctx)
+        self.assertEqual([r["url"] for r in public], [server.MAVEN_CENTRAL_URL])
 
     def test_unfiltered_repo_still_included_for_every_group(self):
         # Regression guard: a maven{} repo with no content{} block is queried
@@ -285,10 +283,10 @@ class TestContentGroupFiltering(unittest.TestCase):
         with temp_project(files) as root:
             ctx = server.build_resolution_context({"projectPath": root})
         self.assertEqual(
-            [r["url"] for r in server._repos_for("com.acme", "lib", ctx)], [CUSTOM_URL]
+            [r["url"] for r in server._repos_for("com.acme", "lib", ctx)], [CUSTOM_URL, server.MAVEN_CENTRAL_URL]
         )
         self.assertEqual(
-            [r["url"] for r in server._repos_for("com.other", "lib2", ctx)], [CUSTOM_URL]
+            [r["url"] for r in server._repos_for("com.other", "lib2", ctx)], [CUSTOM_URL, server.MAVEN_CENTRAL_URL]
         )
 
     def test_multiple_include_group_calls_or_matched(self):
@@ -300,18 +298,17 @@ class TestContentGroupFiltering(unittest.TestCase):
             ctx = server.build_resolution_context({"projectPath": root})
         self.assertEqual(
             [r["url"] for r in server._repos_for("com.github.foo", "lib", ctx)],
-            [self.JITPACK_URL],
+            [self.JITPACK_URL, server.MAVEN_CENTRAL_URL],
         )
         self.assertEqual(
             [r["url"] for r in server._repos_for("com.github.bar", "lib", ctx)],
-            [self.JITPACK_URL],
+            [self.JITPACK_URL, server.MAVEN_CENTRAL_URL],
         )
-        self.assertEqual(server._repos_for("com.github.baz", "lib", ctx), [])
+        public = server._repos_for("com.github.baz", "lib", ctx)
+        self.assertEqual([r["url"] for r in public], [server.MAVEN_CENTRAL_URL])
 
     def test_filtered_out_falls_back_to_public_when_toggle_on(self):
-        # ctx.public_fallback ON still appends public entries even when content
-        # filtering excludes every declared repo for this group — same opt-in
-        # escape hatch as the no-filter case.
+        # The retired switch has no effect on a filtered declaration.
         files = {"settings.gradle.kts": _settings(
             'maven { url = uri("%s"); content { includeGroup("com.github.foo") } }' % self.JITPACK_URL
         )}
@@ -330,7 +327,9 @@ class TestMetadataMerge(unittest.TestCase):
     def _two_repo_ctx(self):
         body = ('maven { url = uri("%s") }; maven { url = uri("%s") }' % (REPO_A, REPO_B))
         with temp_project({"settings.gradle.kts": _settings(body)}) as root:
-            return server.build_resolution_context({"projectPath": root})
+            ctx = server.build_resolution_context({"projectPath": root})
+        ctx.offline = True  # Restrict these merge fixtures to two private hosts.
+        return ctx
 
     def test_merges_listings_without_making_up_publication_tags(self):
         ctx = self._two_repo_ctx()
@@ -498,14 +497,12 @@ class TestMetadataMissNamesQueriedRepos(unittest.TestCase):
 # T-6 — handlers build ctx from projectPath and thread it down
 # ---------------------------------------------------------------------------
 class TestHandlerThreading(unittest.TestCase):
-    def test_check_version_exists_routes_to_declared_repo_only(self):
-        # check_version_exists with a custom-repo-only project routes to the
-        # declared repo; Maven Central is not queried.
+    def test_check_version_exists_prefers_declared_repo_and_checks_central(self):
         files = {"settings.gradle.kts": _settings('maven { url = uri("%s") }' % CUSTOM_URL)}
         with temp_project(files) as root:
             with unittest.mock.patch(
                 "urllib.request.urlopen",
-                side_effect=mock_urlopen([(200, _meta(["1.0.0", "2.0.0"]))]),
+                side_effect=mock_urlopen([(200, _meta(["1.0.0", "2.0.0"])), http_error(server.MAVEN_CENTRAL_URL, 404)]),
             ) as m:
                 out = server.handle_check_version_exists({
                     "groupId": "com.acme", "artifactId": "lib", "version": "2.0.0",
@@ -515,7 +512,7 @@ class TestHandlerThreading(unittest.TestCase):
         self.assertEqual(out["repository"], CUSTOM_URL)
         self.assertEqual(out["resolvedFrom"]["url"], CUSTOM_URL)
         self.assertIs(out["resolvedFrom"]["viaPublicFallback"], False)
-        self.assertFalse(any(u.startswith(server.MAVEN_CENTRAL_URL) for u in _urls(m)))
+        self.assertTrue(_urls(m)[1].startswith(server.MAVEN_CENTRAL_URL))
 
     def test_get_dependency_health_single_repo_preserves_last_published(self):
         # get_dependency_health single-repo -> lastPublishedToMaven carries the
@@ -524,7 +521,9 @@ class TestHandlerThreading(unittest.TestCase):
         files = {"settings.gradle.kts": _settings('maven { url = uri("%s") }' % CUSTOM_URL)}
         responses = [
             (200, _meta(["1.0.0"], "20240515000000")),
+            http_error(server.MAVEN_CENTRAL_URL, 404),
             http_error(CUSTOM_URL, 404, "Not Found"),  # POM
+            http_error(server.MAVEN_CENTRAL_URL, 404),
         ]
         with temp_project(files) as root:
             with unittest.mock.patch(
@@ -576,7 +575,7 @@ class TestProvenanceReporting(unittest.TestCase):
         with temp_project(files) as root:
             with unittest.mock.patch(
                 "urllib.request.urlopen",
-                side_effect=mock_urlopen([(200, _meta(["1.0.0"]))]),
+                side_effect=mock_urlopen([(200, _meta(["1.0.0"])), http_error(server.MAVEN_CENTRAL_URL, 404)]),
             ):
                 out = server.handle_get_latest_version({
                     "groupId": "com.acme", "artifactId": "lib", "projectPath": root,
@@ -599,7 +598,7 @@ class TestProvenanceReporting(unittest.TestCase):
         with temp_project(files) as root:
             with unittest.mock.patch(
                 "urllib.request.urlopen",
-                side_effect=mock_urlopen([(200, _meta(["1.0.0", "2.0.0"]))]),
+                side_effect=mock_urlopen([(200, _meta(["1.0.0", "2.0.0"])), http_error(server.MAVEN_CENTRAL_URL, 404)]),
             ):
                 out = server.handle_check_multiple_dependencies({
                     "dependencies": [{"groupId": "com.acme", "artifactId": "lib"}],
@@ -637,7 +636,9 @@ class TestProvenanceReporting(unittest.TestCase):
         files = {"settings.gradle.kts": _settings('maven { url = uri("%s") }' % CUSTOM_URL)}
         responses = [
             (200, _meta(["1.0.0"], "20240515000000")),
+            http_error(server.MAVEN_CENTRAL_URL, 404),
             http_error(CUSTOM_URL, 404, "Not Found"),  # POM
+            http_error(server.MAVEN_CENTRAL_URL, 404),
         ]
         with temp_project(files) as root:
             with unittest.mock.patch(
@@ -691,7 +692,7 @@ class TestProvenanceReporting(unittest.TestCase):
             ctx = server.build_resolution_context({"projectPath": root})
             with unittest.mock.patch(
                 "urllib.request.urlopen",
-                side_effect=mock_urlopen([(200, _meta(["1.0.0", "2.0.0"]))]),
+                side_effect=mock_urlopen([(200, _meta(["1.0.0", "2.0.0"])), http_error(server.MAVEN_CENTRAL_URL, 404)]),
             ):
                 out = server._get_dependency_changes_impl(
                     "com.acme", "lib", "2.0.0", "3.0.0", ctx,
@@ -711,7 +712,7 @@ class TestProvenanceReporting(unittest.TestCase):
         with temp_project(files) as root:
             with unittest.mock.patch(
                 "urllib.request.urlopen",
-                side_effect=mock_urlopen([(200, _meta([]))]),
+                side_effect=mock_urlopen([(200, _meta([])), http_error(server.MAVEN_CENTRAL_URL, 404)]),
             ):
                 out = server.handle_check_multiple_dependencies({
                     "dependencies": [{"groupId": "com.acme", "artifactId": "lib"}],
@@ -798,6 +799,7 @@ class TestRelocationDetection(unittest.TestCase):
         files = {"settings.gradle.kts": _settings('maven { url = uri("%s") }' % CUSTOM_URL)}
         responses = [
             (200, _meta(["1.0.0"])),
+            http_error(server.MAVEN_CENTRAL_URL, 404),
             (200, _pom({"groupId": "new.group", "artifactId": "new-artifact", "version": "9.0.0"})),
         ]
         with temp_project(files) as root:
@@ -814,7 +816,7 @@ class TestRelocationDetection(unittest.TestCase):
 
     def test_get_latest_version_no_relocation_block_omits_field(self):
         files = {"settings.gradle.kts": _settings('maven { url = uri("%s") }' % CUSTOM_URL)}
-        responses = [(200, _meta(["1.0.0"])), (200, _pom())]
+        responses = [(200, _meta(["1.0.0"])), http_error(server.MAVEN_CENTRAL_URL, 404), (200, _pom())]
         with temp_project(files) as root:
             with unittest.mock.patch(
                 "urllib.request.urlopen", side_effect=mock_urlopen(responses)
@@ -828,6 +830,7 @@ class TestRelocationDetection(unittest.TestCase):
         files = {"settings.gradle.kts": _settings('maven { url = uri("%s") }' % CUSTOM_URL)}
         responses = [
             (200, _meta(["1.0.0"])),
+            http_error(server.MAVEN_CENTRAL_URL, 404),
             (200, _pom({"artifactId": "new-artifact"})),  # partial: groupId/version carry over
         ]
         with temp_project(files) as root:
@@ -845,7 +848,7 @@ class TestRelocationDetection(unittest.TestCase):
 
     def test_check_version_exists_no_relocation_block_omits_field(self):
         files = {"settings.gradle.kts": _settings('maven { url = uri("%s") }' % CUSTOM_URL)}
-        responses = [(200, _meta(["1.0.0"])), (200, _pom())]
+        responses = [(200, _meta(["1.0.0"])), http_error(server.MAVEN_CENTRAL_URL, 404), (200, _pom())]
         with temp_project(files) as root:
             with unittest.mock.patch(
                 "urllib.request.urlopen", side_effect=mock_urlopen(responses)
@@ -1192,14 +1195,14 @@ class TestPerVersionFallbackProvenance(unittest.TestCase):
         self.assertIs(out["resolvedFrom"]["viaPublicFallback"], True)
         self.assertEqual(out["latestVersion"], "1.5.0")
 
-    def test_fallback_off_does_not_query_central_or_warn(self):
+    def test_retired_fallback_off_does_not_disable_public_inquiry(self):
         files = {"settings.gradle.kts": _settings('maven { url = uri("%s") }' % CUSTOM_URL)}
         with temp_project(files) as root:
             with unittest.mock.patch.dict(
-                os.environ, {"MAVEN_MCP_PUBLIC_FALLBACK": ""}, clear=False
+                os.environ, {"MAVEN_MCP_PUBLIC_FALLBACK": "0"}, clear=False
             ), unittest.mock.patch(
                 "urllib.request.urlopen",
-                side_effect=mock_urlopen([(200, _meta(["1.4.0"]))]),
+                side_effect=mock_urlopen([(200, _meta(["1.4.0"])), (200, _meta(["1.3.0"]))]),
             ) as opened:
                 out = server.handle_get_latest_version({
                     "groupId": "com.acme", "artifactId": "lib", "projectPath": root,
@@ -1208,7 +1211,7 @@ class TestPerVersionFallbackProvenance(unittest.TestCase):
         self.assertEqual(out["resolvedFrom"]["url"], CUSTOM_URL)
         self.assertIs(out["resolvedFrom"]["viaPublicFallback"], False)
         urls = [c.args[0].full_url for c in opened.call_args_list]
-        self.assertFalse(any(u.startswith(server.MAVEN_CENTRAL_URL) for u in urls))
+        self.assertTrue(urls[1].startswith(server.MAVEN_CENTRAL_URL))
         self.assertNotIn("warnings", out)
         self.assertNotIn("repositoryErrors", out)
 

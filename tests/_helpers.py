@@ -63,10 +63,18 @@ __all__ = [
     "temp_project",
     "empty_ctx",
     "temp_cache_dir",
+    "ANDROID_REPOSITORIES",
     "write_fake_gradlew",
     "write_smart_gradlew",
     "mock_gradle_resolve",
 ]
+
+
+# Two explicit declarations keep multi-repository fixtures independent of
+# the single trusted host chosen automatically for AndroidX coordinates.
+ANDROID_REPOSITORIES = {
+    "settings.gradle.kts": "dependencyResolutionManagement { repositories { google(); mavenCentral() } }",
+}
 
 
 def empty_ctx(public_fallback: bool = False) -> "server.ResolutionContext":

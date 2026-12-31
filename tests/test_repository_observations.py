@@ -1,6 +1,7 @@
 """One observation per metadata document, regardless of the candidate policy."""
 
 import json
+import os
 import unittest
 import unittest.mock
 
@@ -78,6 +79,15 @@ class PublishedMetadataTest(unittest.TestCase):
         for row in (comparison, audit):
             self.assertNotIn("latestVersion", row)
             self.assertNotIn("upgradeType", row)
+            candidates = {c["version"]: c for c in row["candidates"]}
+            self.assertEqual(candidates["1.1"]["source"], {
+                "repository": PRIVATE, "alsoFoundIn": [CENTRAL],
+            })
+            self.assertEqual(candidates["1.2-SNAPSHOT"]["source"], {
+                "repository": PRIVATE, "alsoFoundIn": [],
+            })
+            self.assertEqual(candidates["2.0"]["connectsThrough"], CENTRAL)
+            self.assertTrue(candidates["2.0"]["connectable"])
 
     def test_selected_line_and_bulk_do_not_copy_either_latest_tag(self):
         latest = self._call("get_latest_version", GA)
@@ -136,3 +146,147 @@ class PublishedMetadataTest(unittest.TestCase):
             metadata = server.fetch_metadata("org.example", "widget", ctx)
         self.assertEqual(metadata["published"][0]["repository"], "https://***@private.example/m2")
         self.assertNotIn("secret", json.dumps(metadata))
+
+
+class InquiryAndBuildRouteTest(unittest.TestCase):
+    def _project(self, body):
+        return {"settings.gradle.kts": "dependencyResolutionManagement { repositories { " + body + " } }"}
+
+    def _lookup(self, project, responses, tool="get_latest_version", **args):
+        with temp_project(project) as root, unittest.mock.patch(
+            "urllib.request.urlopen", side_effect=mock_urlopen(responses),
+        ) as opened, unittest.mock.patch.object(
+            server, "check_relocation", return_value=None,
+        ):
+            result = server.TOOL_HANDLERS[tool]({**GA, **args, "projectPath": root})
+        self.assertEqual(opened.call_count, len(responses))
+        schema = next(t["outputSchema"] for t in server.TOOLS if t["name"] == tool)
+        validate_against_schema(result, schema)
+        return result
+
+    def test_exact_listing_beats_earlier_stale_route_and_preserves_query_order(self):
+        project = self._project(f"""
+            // mavenCentral()
+            maven {{ url = uri("{PRIVATE}") }}
+            maven("https://first.example/m2")
+            google()
+            maven("https://later.example/m2")
+        """)
+        responses = [(200, PRIVATE_DOCUMENT)] + [(200, CENTRAL_DOCUMENT)] * 4
+        out = self._lookup(project, responses)
+        self.assertEqual([o["repository"] for o in out["published"]], [
+            PRIVATE, "https://first.example/m2", server.GOOGLE_MAVEN_URL,
+            "https://later.example/m2", CENTRAL,
+        ])
+        self.assertEqual(out["source"], {
+            "repository": "https://first.example/m2",
+            "alsoFoundIn": [server.GOOGLE_MAVEN_URL, "https://later.example/m2", CENTRAL],
+        })
+        self.assertEqual(out["connectsThrough"], "https://first.example/m2")
+        self.assertTrue(out["connectable"])
+        self.assertFalse(out["resolvedFrom"]["viaPublicFallback"])
+        self.assertEqual(out["availableLines"][0]["source"], out["source"])
+
+    def test_stale_declared_listing_is_a_route_but_not_an_exact_source(self):
+        project = self._project(f'maven("{PRIVATE}")')
+        out = self._lookup(project, [(200, PRIVATE_DOCUMENT), (200, CENTRAL_DOCUMENT)])
+        self.assertEqual(out["latestVersion"], "2.0")
+        self.assertEqual(out["source"], {"repository": CENTRAL, "alsoFoundIn": []})
+        self.assertEqual(out["resolvedFrom"]["url"], CENTRAL)
+        self.assertTrue(out["resolvedFrom"]["viaPublicFallback"])
+        self.assertTrue(out["connectable"])
+        self.assertEqual(out["connectsThrough"], PRIVATE)
+
+    def test_public_hit_survives_declared_miss_or_failure_without_inventing_a_route(self):
+        for code in (404, 401):
+            with self.subTest(code=code):
+                out = self._lookup(
+                    self._project(f'maven("{PRIVATE}")'),
+                    [http_error(PRIVATE, code), (200, CENTRAL_DOCUMENT)],
+                    "check_version_exists", version="2.0",
+                )
+                self.assertEqual(out["existenceStatus"], "exists")
+                self.assertTrue(out["exists"])
+                self.assertFalse(out["connectable"])
+                self.assertNotIn("connectsThrough", out)
+                self.assertEqual(out["source"]["repository"], CENTRAL)
+                self.assertEqual("repositoryErrors" in out, code == 401)
+
+    def test_no_project_and_filtered_declarations_do_not_authorize_public_credentials(self):
+        for project in (
+            {},
+            self._project('mavenCentral { content { includeGroup("other") } }'),
+            self._project(f'maven("{CENTRAL}/") {{ content {{ includeGroup("other") }} }}'),
+            self._project('/* mavenCentral() */ mavenLocal()'),
+            {"pom.xml": f"<project><!-- <repositories><repository><url>{CENTRAL}</url>"
+                        "</repository></repositories> --></project>"},
+        ):
+            with self.subTest(project=project), unittest.mock.patch.object(
+                server, "resolve_repo_credentials", return_value={"type": "bearer", "token": "private"},
+            ) as resolve:
+                out = self._lookup(project, [(200, CENTRAL_DOCUMENT)])
+                resolve.assert_not_called()
+                self.assertFalse(out["connectable"])
+                self.assertNotIn("connectsThrough", out)
+                self.assertEqual(out["source"], {"repository": CENTRAL, "alsoFoundIn": []})
+
+    def test_deduplicate_declarations_and_rewrites_before_http(self):
+        project = self._project(f'maven("{CENTRAL}/"); mavenCentral()')
+        out = self._lookup(project, [(200, CENTRAL_DOCUMENT)])
+        self.assertEqual(out["connectsThrough"], CENTRAL + "/")
+        self.assertEqual(out["source"]["alsoFoundIn"], [])
+        with unittest.mock.patch.dict(os.environ, {"MAVEN_MCP_REPOSITORY_BASE": PRIVATE}):
+            out = self._lookup(self._project(f'maven("{PRIVATE}")'), [(200, PRIVATE_DOCUMENT)])
+        self.assertEqual(out["source"], {"repository": PRIVATE, "alsoFoundIn": []})
+        self.assertEqual(out["connectsThrough"], PRIVATE)
+
+    def test_absence_and_failed_lookup_do_not_look_like_empty_lines(self):
+        for response, status in (
+            (http_error(CENTRAL, 404), "absent"),
+            (http_error(CENTRAL, 403), "unknown"),
+            ((200, b"<html><!-- <metadata/> -->Sign in</html>"), "unknown"),
+            ((200, b"<metadata><versioning>"), "unknown"),
+        ):
+            with self.subTest(status=status):
+                out = self._lookup({}, [response])
+                self.assertEqual(out["status"], status)
+                self.assertEqual("repositoryErrors" in out, status == "unknown")
+                for field in ("availableLines", "allVersionsCount", "latestVersion", "source", "connectable"):
+                    self.assertNotIn(field, out)
+        success = self._lookup({}, [(200, b"<metadata/>")])
+        self.assertEqual(success["status"], "exists")
+        self.assertEqual(success["availableLines"], [])
+        self.assertEqual(success["allVersionsCount"], 0)
+
+    def test_offline_also_protects_parent_discovery_and_optional_public_search(self):
+        project = {"pom.xml": """<project><parent><groupId>corp</groupId>
+            <artifactId>base</artifactId><version>1</version><relativePath/></parent>
+            <repositories><repository><url>https://repo1.maven.org/alternate</url></repository>
+            </repositories></project>"""}
+        with temp_project(project) as root, unittest.mock.patch.dict(
+            os.environ, {"MAVEN_MCP_OFFLINE": "1"},
+        ), unittest.mock.patch("urllib.request.urlopen") as opened:
+            out = server.handle_get_latest_version({**GA, "projectPath": root})
+            self.assertEqual(out["status"], "unknown")
+            opened.assert_not_called()
+        with temp_project(self._project(f'maven("{PRIVATE}")')) as root, unittest.mock.patch.dict(
+            os.environ, {"MAVEN_MCP_OFFLINE": "1"},
+        ), unittest.mock.patch(
+            "urllib.request.urlopen", side_effect=mock_urlopen([http_error(PRIVATE, 404)]),
+        ) as opened:
+            out = server.handle_verify_coordinates({"dependencies": [GA], "projectPath": root})
+        self.assertEqual(out["results"][0]["existenceStatus"], "absent")
+        self.assertEqual(opened.call_count, 1)
+
+    def test_expired_exact_probe_uses_later_cached_success_without_network(self):
+        ctx = server.ResolutionContext(".", {
+            "dependency": [{"name": "private", "url": PRIVATE}],
+        }, tool_deadline=0)
+        with unittest.mock.patch.object(
+            server, "_peek_metadata_cache", side_effect=[None, (200, CENTRAL_DOCUMENT)],
+        ), unittest.mock.patch("urllib.request.urlopen") as opened:
+            result = server.check_version_in_repos("org.example", "widget", "2.0", ctx)
+        opened.assert_not_called()
+        self.assertIsNone(result.error)
+        self.assertEqual(result.entry["url"], CENTRAL)
+        self.assertIn("deadline", result.metadata["_repositoryErrors"][0]["message"])

@@ -700,12 +700,12 @@ class TestHttpGetCached(unittest.TestCase):
         )
         with unittest.mock.patch(
             "urllib.request.urlopen",
-            side_effect=mock_urlopen([(200, _META_XML)]),
+            side_effect=mock_urlopen([(200, _META_XML), (200, _META_XML)]),
         ) as m:
             server.fetch_metadata("com.example", "artifact", ctx)
+            self.assertEqual(m.call_count, 2)
             server.fetch_metadata("com.example", "artifact", ctx)
-        self.assertEqual(m.call_count, 1,
-                         "private repo response must be cached after first call")
+        self.assertEqual(m.call_count, 2, "both private and public documents must be cached")
 
     # ---- T-2 (11): denylist bypass ------------------------------------------
 

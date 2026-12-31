@@ -1223,7 +1223,9 @@ def _authorization_header(creds: Dict[str, str]) -> str:
 
 
 def _repo_request_headers(entry: Dict[str, Any]) -> Dict[str, str]:
-    """UA headers plus optional Authorization for ``entry`` (#291)."""
+    """Keep automatic public queries independent of project credentials."""
+    if entry.get("is_public_fallback") and _is_well_known_public_url(entry["url"]):
+        return _make_headers()
     creds = resolve_repo_credentials(entry)
     if not creds:
         return _make_headers()
@@ -1268,6 +1270,8 @@ _PUBLIC_REPO_MIRROR_IDS = {
     GOOGLE_MAVEN_URL.rstrip("/"): ("google", "Google Maven"),
     GRADLE_PLUGIN_PORTAL_URL.rstrip("/"): ("gradle-plugins", "Gradle Plugin Portal"),
 }
+
+_PUBLIC_REPO_HOSTS = frozenset(urllib.parse.urlsplit(url).hostname for url in _PUBLIC_REPO_MIRROR_IDS)
 
 
 def _env_flag(name: str) -> bool:
@@ -1986,18 +1990,15 @@ def _aar_url(base: str, group_id: str, artifact_id: str, version: str) -> str:
 
 
 class ResolutionContext:
-    """Repository-resolution context built ONCE at the handler boundary and
-    threaded down to every resolver. ``scoped_repos`` is the
-    ``discover_repositories`` result and doubles as the per-invocation memo (no
-    separate cache map). Closed-mode fields (#294) — ``offline``,
-    ``repository_base``, ``mirrors`` — and ``public_fallback`` are read from
-    the environment at construction, never sniffed in leaf functions."""
+    """Repository policy and declarations for one tool invocation."""
 
     def __init__(
         self,
         project_path: str,
         scoped_repos: Dict[str, List[Dict[str, str]]],
-        public_fallback: bool,
+        # Retain this positional slot for direct Python callers. The former
+        # environment switch no longer changes the inquiry set.
+        public_fallback: Optional[bool] = None,
         offline: bool = False,
         repository_base: Optional[str] = None,
         mirrors: Optional[List[Dict[str, str]]] = None,
@@ -2005,7 +2006,6 @@ class ResolutionContext:
     ) -> None:
         self.project_path = project_path
         self.scoped_repos = scoped_repos
-        self.public_fallback = public_fallback
         self.offline = offline
         self.repository_base = repository_base
         self.mirrors = list(mirrors) if mirrors else []
@@ -2014,40 +2014,29 @@ class ResolutionContext:
         self.tool_deadline = tool_deadline
 
 
-def _public_fallback_enabled() -> bool:
-    """MAVEN_MCP_PUBLIC_FALLBACK toggle. Default OFF (closed-mode #294 wants it
-    off); when ON, public repos are appended even for projects that declare
-    their own repositories (escape hatch for implicit/inherited-repo builds)."""
-    return _env_flag("MAVEN_MCP_PUBLIC_FALLBACK")
-
-
-def build_resolution_context(args: Dict) -> "ResolutionContext":
-    """Build a ResolutionContext from a tool-call args dict at the handler
-    boundary. project_path defaults to the current working directory; closed-
-    mode toggles and mirrors are read here once, not in the leaf resolvers."""
-    project_path = args.get("projectPath") or os.getcwd()
+def _repository_context(project_path: str) -> ResolutionContext:
+    """Load network policy before discovery can request a parent POM."""
     return ResolutionContext(
-        project_path,
-        discover_repositories(project_path),
-        _public_fallback_enabled(),
+        project_path, {"dependency": [], "plugin": []},
         offline=_offline_enabled(),
         repository_base=_repository_base(),
         mirrors=_load_mirrors(),
     )
 
 
+def build_resolution_context(args: Dict) -> ResolutionContext:
+    ctx = _repository_context(args.get("projectPath") or os.getcwd())
+    ctx.scoped_repos = discover_repositories(ctx.project_path, ctx)
+    return ctx
+
+
 def _public_repos(group_id: str, artifact_id: str) -> List[Tuple[str, str]]:
-    """Static well-known routing (most-specific first): Gradle Plugin Portal for
-    plugin markers, Google Maven for the AndroidX/Google group prefixes, Maven
-    Central always last. Used as the public fallback when the project declares no
-    HTTP-queryable repository for the coordinate's scope."""
-    repos: List[Tuple[str, str]] = []
+    """One trusted source. A plugin marker takes precedence over its group."""
     if artifact_id.endswith(".gradle.plugin"):
-        repos.append(("Gradle Plugin Portal", GRADLE_PLUGIN_PORTAL_URL))
-    if any(group_id.startswith(p) for p in GOOGLE_MAVEN_GROUPS):
-        repos.append(("Google Maven", GOOGLE_MAVEN_URL))
-    repos.append(("Maven Central", MAVEN_CENTRAL_URL))
-    return repos
+        return [("Gradle Plugin Portal", GRADLE_PLUGIN_PORTAL_URL)]
+    if any(group_id == p.rstrip(".") or group_id.startswith(p) for p in GOOGLE_MAVEN_GROUPS):
+        return [("Google Maven", GOOGLE_MAVEN_URL)]
+    return [("Maven Central", MAVEN_CENTRAL_URL)]
 
 
 def _finalize_repo_entries(
@@ -2066,7 +2055,7 @@ def _finalize_repo_entries(
             host = _repo_host(ctx.repository_base) or ctx.repository_base
             e["name"] = host
         e = _apply_mirror_to_entry(e, ctx.mirrors)
-        if ctx.offline and _is_well_known_public_url(e["url"]):
+        if ctx.offline and _url_host(e["url"]).rstrip(".") in _PUBLIC_REPO_HOSTS:
             continue
         out.append(e)
     return _dedup_repos(out)
@@ -2075,65 +2064,43 @@ def _finalize_repo_entries(
 def _repos_for(
     group_id: str, artifact_id: str, ctx: "ResolutionContext"
 ) -> List[Dict[str, Any]]:
-    """Project-first repository resolution. ``ctx`` is REQUIRED — a public-only
-    default would silently resurrect #310. Returns rich entries
-    ``{name, url, scope, is_public_fallback}``, most-specific first.
+    """Eligible declarations in build order, then one independent public query.
 
-    Coordinate kind: a ``.gradle.plugin`` marker artifact resolves in the plugin
-    scope, everything else in the dependency scope. If that scope declares >=1
-    HTTP-queryable repository (mavenLocal's ``file://`` marker does NOT count) the
-    declared repos are returned EXACTLY, with no implicit public append — the
-    #299/#310 core. Otherwise the static public routing is the fallback. When
-    ``ctx.public_fallback`` is ON the public repos are appended even for a
-    declared scope (deduped by URL).
-
-    Closed mode (#294): ``ctx.mirrors`` rewrite matched repo URLs (settings.xml
-    ``mirrorOf`` / Gradle init heuristic); ``ctx.repository_base`` replaces
-    well-known public URLs; ``ctx.offline`` drops any remaining public hosts so
-    they are never contacted."""
+    A declaration excluded by its content filter cannot provide build access
+    or credentials for the public entry, even when both URLs are identical.
+    Rewrites and offline filtering apply to the entire set. When a mirror
+    collapses entries, the earliest declaration wins.
+    """
     scope = "plugin" if artifact_id.endswith(".gradle.plugin") else "dependency"
-    declared = ctx.scoped_repos.get(scope, [])
-    # mavenLocal / file:// markers are non-queryable; scheme check is
-    # case-insensitive so ``FILE://`` cannot bypass the guard (#348).
-    queryable = [r for r in declared if not _is_file_url(r["url"])]
-
-    # When offline with no repository_base and no mirrors, public fallbacks are
-    # suppressed entirely — contacting repo1.maven.org would only hang.
-    public_entries: List[Dict[str, Any]] = []
-    if (not ctx.offline) or ctx.repository_base or ctx.mirrors:
-        public_entries = [
-            {"name": name, "url": url, "scope": scope, "is_public_fallback": True}
-            for name, url in _public_repos(group_id, artifact_id)
-        ]
-
-    if not queryable:
-        return _finalize_repo_entries(public_entries, ctx)
-
-    # Content/group filtering (#320): a repo with an attached `includeGroup` /
-    # `includeGroupByRegex` filter is only consulted for a coordinate whose
-    # groupId actually matches — mirrors Gradle's own content filtering so a
-    # group-scoped repo (JitPack scoped to `com.github.*`, a filtered Google
-    # Maven declaration, etc.) is never queried for a group the real build
-    # would never route to it (the #299 false-availability class). Unfiltered
-    # repos are unaffected — the filter is opt-in per repo, not a new default
-    # restriction. If filtering excludes every declared repo, the scope is
-    # still treated as "declared" (not empty) — no unconditional public
-    # fallback, only the same opt-in `ctx.public_fallback` append as below.
-    matched = [r for r in queryable if _repo_matches_group(r, group_id)]
-
-    entries = [
+    entries: List[Dict[str, Any]] = [
         {"name": r["name"], "url": r["url"], "scope": scope, "is_public_fallback": False}
-        for r in matched
+        for r in ctx.scoped_repos.get(scope, [])
+        if _url_scheme(r["url"]) in ("http", "https") and _repo_matches_group(r, group_id)
     ]
-    if ctx.public_fallback and public_entries:
-        entries.extend(public_entries)
-        return _finalize_repo_entries(_dedup_repos(entries), ctx)
-    return _finalize_repo_entries(entries, ctx)
+    entries.extend(
+        {"name": name, "url": url, "scope": scope, "is_public_fallback": True}
+        for name, url in _public_repos(group_id, artifact_id)
+    )
+    return _finalize_repo_entries(_dedup_repos(entries), ctx)
 
 
 def _parse_metadata_xml(xml: str, group_id: str, artifact_id: str) -> Dict[str, Any]:
-    xml = _strip_xml_comments(xml)
+    xml = _strip_xml_comments(xml).strip("\ufeff \r\n\t")
+    if xml.startswith("<?xml"):
+        xml = xml.partition("?>")[2].lstrip()
+    # Do not let a login page or truncated response masquerade as an
+    # empty listing. This is an envelope check, not an XML parser.
+    root = re.match(r"<metadata(?=[\s/>])[^>]*>", xml)
+    if not root:
+        raise ValueError("invalid Maven metadata")
+    if root[0].endswith("/>"):
+        if root.end() != len(xml):
+            raise ValueError("invalid Maven metadata")
+    elif not xml.endswith("</metadata>"):
+        raise ValueError("incomplete Maven metadata")
     listing = re.search(r"<versions>([\s\S]*?)</versions>", xml)
+    if not listing and "<versions>" in xml:
+        raise ValueError("incomplete version listing")
     versions = re.findall(r"<version>([^<]+)</version>", listing.group(1)) if listing else []
     return {
         "groupId": group_id,
@@ -2378,16 +2345,15 @@ def _untried_probe(exc: BaseException) -> bool:
         isinstance(exc, urllib.error.URLError)
         and "no response and no transport error" in str(exc)
     )
-def _version_source(entry: Dict[str, Any]) -> Dict[str, Any]:
-    """Already-redacted record of the first repo that lists a version string.
 
-    Not published. ``name`` is the warning label (the entry name, so Maven
-    Central stays "Maven Central"). Raw URLs are never stored.
-    """
-    label = entry.get("name") or entry.get("url") or "repository"
+
+def _version_source(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """Record only redacted repository facts, never request credentials."""
     return {
-        "resolvedFrom": _to_resolved_from(entry),
-        "name": _strip_userinfo(label),
+        "url": _strip_userinfo(entry["url"]),
+        "scope": entry["scope"],
+        "name": _strip_userinfo(entry["name"]),
+        "is_public_fallback": entry["is_public_fallback"],
     }
 
 
@@ -2412,6 +2378,7 @@ def _declared_repo_status_warns(status: Any) -> bool:
     429, transport errors (no status), and 404 do not.
     """
     return status in (401, 403) or (isinstance(status, int) and 500 <= status < 600)
+
 
 def _metadata_probe_error(
     ctx: "ResolutionContext",
@@ -2447,78 +2414,47 @@ def _metadata_probe_error(
     return f"HTTP {status} from {_strip_userinfo(entry['name'])}"
 
 
-def fetch_metadata(group_id: str, artifact_id: str, ctx: "ResolutionContext") -> Dict[str, Any]:
-    """Query every repo in ``ctx`` and MERGE results across those answering 200:
-    version sets are unioned, deduped and sorted ascending so a private repo's
-    extra versions are not lost to a first-hit short-circuit (#311); ``lastUpdated``
-    carries the most-recent value across answering repos. If NO repo answers (all
-    404/error) a ``ValueError`` is raised. One queried repo keeps the legacy
-    clause; more than one names every queried repo, joined with ``"; "``. An
-    empty repo list keeps the offline / content-filter messages. Each
-    ``published`` observation keeps its repository's own tags. Neither tag
-    adds a version to the listing or participates in candidate selection.
+def _probe_metadata(
+    group_id: str, artifact_id: str, ctx: ResolutionContext, *, live: bool = False,
+) -> Dict[str, Any]:
+    """Collect all repository observations without treating failures as misses.
 
-    Provenance is per version, not per first HTTP 200. ``_versionSources`` maps
-    each version string to the first repo in ``_repos_for`` order that lists it
-    (exact string match). ``_repositoryErrors`` keeps failures a later success
-    used to drop. Neither key is a tool result — callers project them through
-    ``_attach_version_provenance``. A definitive 404 is absence, not an error.
+    The exact version map preserves query order and includes only versions
+    in the listing, independent of publication tags and version comparison.
+    verify_coordinates always takes the live path. Cached lookups share
+    audit deadline handling, including exact publication checks.
     """
     repos = _repos_for(group_id, artifact_id, ctx)
-    merged_versions: List[str] = []
     last_updated: Optional[str] = None
     published: List[Dict[str, str]] = []
-    # An empty `repos` list has no entry to set a last_err from — default to an
-    # explicit reason instead of leaving this None (which would surface as the
-    # confusing "...: None"). Two causes since #320/#294: content/group filtering
-    # excluded every declared repo, or offline/closed mode dropped all public
-    # hosts with no mirror / REPOSITORY_BASE replacement. Wording is shared with
-    # check_version_in_repos via _metadata_probe_error so the two cannot drift.
-    if not repos:
-        last_err = _metadata_probe_error(ctx)
-    else:
-        last_err = None
-    # One clause per queried repo that did not answer 200, in _repos_for order.
-    # A single clause stays byte-identical to the previous last_err overwrite.
-    # Joined with "; " only when more than one repo was queried and none answered.
-    miss_clauses: List[str] = []
-    # Per-version first listing, in _repos_for order. Not the first HTTP 200.
-    version_sources: Dict[str, Dict[str, Any]] = {}
+    answering: List[Dict[str, Any]] = []
+    version_sources: Dict[str, List[Dict[str, Any]]] = {}
     repository_errors: List[Dict[str, Any]] = []
+    miss_clauses: List[str] = []
+    if not repos:
+        miss_clauses.append(_metadata_probe_error(ctx))
+    tool_deadline = ctx.tool_deadline
     for index, entry in enumerate(repos):
         # entry["name"] can be the literal repo URL for maven("url")
         # declarations (name == url); redact before it reaches tool-facing text.
         name = _strip_userinfo(entry["name"])
         url = _metadata_url(entry["url"], group_id, artifact_id)
-        tool_deadline = getattr(ctx, "tool_deadline", None)
         # Disk wins over both short-circuits below. A remembered timeout must
         # not hide a 200 stored later by another tool, and a passed deadline
         # must not skip a document that is already local (#41 follow-up).
-        cached = _peek_metadata_cache(entry, url) if tool_deadline is not None else None
+        cached = _peek_metadata_cache(entry, url) if not live and tool_deadline is not None else None
         if cached is not None:
             _repo_failure_forget(url)
             status, body = cached
         else:
             if tool_deadline is not None and _now() >= tool_deadline:
-                # A later repository was never tried. Name the one we stopped on
-                # instead of a deadline-only phrase (#41). Do not publish a
-                # probe label: this GET is not sent. Prior miss clauses stay
-                # in the message so a 404 still names every repo that was asked.
-                prior = "; ".join(miss_clauses)
-                if prior:
-                    last_err = (
-                        f"{prior}; skipped {name} after the "
-                        f"{TOOL_DEADLINE}s tool deadline"
-                    )
-                else:
-                    last_err = (
-                        f"timed out contacting {name} before the "
-                        f"{TOOL_DEADLINE}s tool deadline; "
-                        f"later repositories were not queried"
-                    )
-                repository_errors.append(_repository_error(entry, None, last_err))
-                break
-            if tool_deadline is not None:
+                # No more network. A later repository may still have a
+                # usable cached listing, even when this one has expired.
+                clause = f"skipped {name} after the {TOOL_DEADLINE}s tool deadline"
+                miss_clauses.append(clause)
+                repository_errors.append(_repository_error(entry, None, clause))
+                continue
+            if not live and tool_deadline is not None:
                 remembered = _repo_failure_lookup(url)
                 if remembered is not None:
                     message, code = remembered
@@ -2532,19 +2468,11 @@ def fetch_metadata(group_id: str, artifact_id: str, ctx: "ResolutionContext") ->
             )
             try:
                 status, body = _repo_http_get(
-                    entry, url, TTL_METADATA,
+                    entry, url, None if live else TTL_METADATA,
                     timeout=timeout, deadline_monotonic=mono_deadline,
                 )
             except Exception as e:
-                # Never interpolate str(e) here: a userinfo URL (https://user:pass@host)
-                # makes urlopen raise http.client.InvalidURL — NOT a urllib.error.URLError,
-                # so it lands in this generic branch — whose message embeds the raw
-                # password (e.g. "nonnumeric port: 'pass@host'"), a string shape
-                # _strip_userinfo cannot redact (it only redacts a value that IS a bare
-                # scheme://user:pass@host URL, not a credential fragment embedded in
-                # free text). Build the message from known-safe components instead:
-                # the exception type name plus the already-redacted repo name.
-                clause = f"{type(e).__name__} from {name}"
+                clause = _metadata_probe_error(ctx, entry, exc=e)
                 miss_clauses.append(clause)
                 repository_errors.append(_repository_error(entry, None, clause))
                 if (
@@ -2557,37 +2485,31 @@ def fetch_metadata(group_id: str, artifact_id: str, ctx: "ResolutionContext") ->
             if status in (200, 404):
                 _repo_failure_forget(url)
         if status == 200:
-            parsed = _parse_metadata_xml(body.decode("utf-8", errors="replace"), group_id, artifact_id)
+            try:
+                parsed = _parse_metadata_xml(body.decode("utf-8", errors="replace"), group_id, artifact_id)
+            except ValueError:
+                clause = f"invalid Maven metadata from {name}"
+                miss_clauses.append(clause)
+                repository_errors.append(_repository_error(entry, status, clause))
+                continue
             # Even a repository with an empty listing may have publication
             # tags. A missing tag stays absent regardless of the other hosts.
-            observation = {"authority": "published", "repository": _strip_userinfo(entry["url"])}
+            source = _version_source(entry)
+            answering.append(source)
+            observation = {"authority": "published", "repository": source["url"]}
             for tag in ("latest", "release"):
                 if parsed[tag]:
                     observation[tag] = parsed[tag]
             published.append(observation)
-            # An empty version list claims no later version.
-            source = _version_source(entry)
-            for version in parsed["versions"]:
-                if version not in version_sources:
-                    version_sources[version] = source
-            merged_versions.extend(parsed["versions"])
+            for version in dict.fromkeys(parsed["versions"]):
+                version_sources.setdefault(version, []).append(source)
             lu = parsed.get("lastUpdated")
             if lu and (last_updated is None or lu > last_updated):
                 last_updated = lu
-        elif status in (401, 403):
-            # Private/corporate repos reject unauthenticated (or wrong-cred)
-            # probes with 401/403 — surface a clear "auth required" signal
-            # rather than a bare HTTP code (#291). Never include secrets.
-            clause = _auth_required_message(entry, status)
-            miss_clauses.append(clause)
-            repository_errors.append(_repository_error(entry, status, clause))
         elif status == 404:
-            # Definitive absence. Same miss text as a generic HTTP status,
-            # but not a repositoryError — a later fallback answer must not
-            # report the 404 as a failed repo.
             miss_clauses.append(f"HTTP {status} from {name}")
         else:
-            clause = f"HTTP {status} from {name}"
+            clause = _metadata_probe_error(ctx, entry, status)
             miss_clauses.append(clause)
             repository_errors.append(_repository_error(entry, status, clause))
             # 429 stays uncached (rate-limit must re-hit). 5xx is remembered
@@ -2595,56 +2517,97 @@ def fetch_metadata(group_id: str, artifact_id: str, ctx: "ResolutionContext") ->
             # is a definitive absence, not a failure to remember.
             if tool_deadline is not None and 500 <= status < 600:
                 _repo_failure_remember(url, clause, status)
-    if not published:
-        # Empty `repos` keeps the two messages above byte-for-byte. A queried
-        # set joins every clause so a 404 names every repo that was asked, not
-        # only the last last_err. One queried repo stays byte-identical.
-        # A deadline break already composed last_err, including prior clauses.
-        if repos and last_err is None:
-            last_err = "; ".join(miss_clauses)
-        raise ValueError(f"Could not fetch metadata for {group_id}:{artifact_id}: {last_err}")
-    versions = sorted(set(merged_versions), key=functools.cmp_to_key(compare_versions))
+    # A transport error never supersedes a listing, but a negative
+    # answer requires complete coverage (also for exact version probes).
+    unknown = None
+    if repository_errors:
+        unknown = repository_errors[-1]["message"]
+    elif not repos:
+        unknown = miss_clauses[0]
     return {
         "groupId": group_id,
         "artifactId": artifact_id,
-        "versions": versions,
+        "versions": sorted(version_sources, key=functools.cmp_to_key(compare_versions)),
         "published": published,
         "lastUpdated": last_updated,
         "_versionSources": version_sources,
+        "_answering": answering,
         "_repositoryErrors": repository_errors,
+        "_unknown": unknown,
+        "_failure": "; ".join(miss_clauses) if not published else None,
     }
+
+
+class _MetadataUnavailableError(ValueError):
+    """Preserve diagnostics for status-aware consumers and existing error rows."""
+
+    def __init__(self, metadata: Dict[str, Any]) -> None:
+        self.metadata = metadata
+        super().__init__(
+            f"Could not fetch metadata for {metadata['groupId']}:{metadata['artifactId']}: "
+            f"{metadata['_failure']}"
+        )
+
+
+def fetch_metadata(group_id: str, artifact_id: str, ctx: ResolutionContext) -> Dict[str, Any]:
+    """Return all listings, or the per-repository reason none could be read."""
+    metadata = _probe_metadata(group_id, artifact_id, ctx)
+    if not metadata["published"]:
+        raise _MetadataUnavailableError(metadata)
+    return metadata
+
+
+def _attach_listing(
+    row: Dict[str, Any], metadata: Dict[str, Any], version: Optional[str],
+    source_key: str = "source",
+) -> Optional[Dict[str, Any]]:
+    """Attribute a single exact listing independently of the build route."""
+    locations = (metadata.get("_versionSources") or {}).get(version)
+    if not locations:
+        return None
+    first = locations[0]
+    row[source_key] = {
+        "repository": first["url"],
+        "alsoFoundIn": [entry["url"] for entry in locations[1:]],
+    }
+    # The first declaring repo that lists the version takes precedence.
+    # Otherwise a declared repository serving the GA can still be the
+    # project's route (e.g. a proxy with stale metadata). Never assume
+    # a route from a filtered declaration, failed request or public query.
+    route = first if not first["is_public_fallback"] else next(
+        (e for e in metadata.get("_answering", []) if not e["is_public_fallback"]), None,
+    )
+    row["connectable"] = route is not None
+    if route:
+        row["connectsThrough"] = route["url"]
+    return first
 
 
 def _attach_version_provenance(
     result: Dict[str, Any],
     metadata: Dict[str, Any],
     version: Optional[str],
+    *,
+    source_key: str = "source",
 ) -> None:
-    """Project tool-facing provenance for ``version`` onto ``result``.
+    """Attach metadata diagnostics and per-version facts to a fresh tool row.
 
-    The only writer of ``resolvedFrom``, ``repositoryErrors``, and ``warnings``
-    from metadata. Does not mutate ``metadata`` (audit workers share one cached
-    object). A version missing from ``_versionSources`` omits ``resolvedFrom``
-    and does not fall back to the first HTTP 200 or to a ``resolvedFrom`` key
-    a test double left on the metadata dict. Empty ``warnings`` and
-    ``repositoryErrors`` are omitted.
+    Audit workers can share metadata. Only the result and its freshly
+    selected candidates/line rows are modified.
     """
-    if "published" in metadata:
+    if metadata.get("published"):
         result["published"] = metadata["published"]
-    sources = metadata.get("_versionSources") or {}
-    source = sources.get(version) if isinstance(version, str) else None
-    resolved = source.get("resolvedFrom") if source else None
-    if resolved:
-        result["resolvedFrom"] = {
-            "url": resolved["url"],
-            "scope": resolved["scope"],
-            "viaPublicFallback": resolved["viaPublicFallback"],
-        }
+    for field in ("availableLines", "candidates"):
+        for row in result.get(field, []):
+            _attach_listing(row, metadata, row["version"])
+    source = _attach_listing(result, metadata, version, source_key)
+    if source:
+        result["resolvedFrom"] = _to_resolved_from(source)
 
     errors = metadata.get("_repositoryErrors") or []
     reported_errors: List[Dict[str, Any]] = []
     clauses: List[str] = []
-    if source and resolved and resolved.get("viaPublicFallback"):
+    if source and source["is_public_fallback"]:
         clauses.append(
             f"{version} found only on {source['name']} (public fallback)"
         )
@@ -2674,49 +2637,18 @@ class _VersionInRepos(NamedTuple):
 
     entry: Optional[Dict[str, Any]]
     error: Optional[str]
+    metadata: Optional[Dict[str, Any]] = None
 
 
 def check_version_in_repos(
-    group_id: str, artifact_id: str, version: str, ctx: "ResolutionContext"
+    group_id: str, artifact_id: str, version: str, ctx: ResolutionContext,
 ) -> _VersionInRepos:
-    """Probe metadata for ``version`` without collapsing a failed lookup into a miss.
-
-    Hit short-circuits and discards any earlier unverifiable error: any HTTP 200
-    whose metadata lists ``version`` wins, even if a sibling probe failed. A
-    definitive miss is every probe being HTTP 404 or an HTTP 200 that omits the
-    version. Anything else — 401/403, 429, 5xx, any other non-200 non-404, a
-    transport exception, or zero repositories — is unknown and carries
-    ``_metadata_probe_error`` text. An omitting 200 and a 404 do not overwrite
-    that error. A later listing 200 still wins, so an unverifiable probe does
-    not stop the walk. Does not raise, and does not fetch a POM.
-    """
-    repos = _repos_for(group_id, artifact_id, ctx)
-    if not repos:
-        return _VersionInRepos(None, _metadata_probe_error(ctx))
-    # Last unverifiable probe in _repos_for order, matching fetch_metadata's
-    # overwrite. Left unset when every probe so far is a definitive negative.
-    last_err: Optional[str] = None
-    for entry in repos:
-        url = _metadata_url(entry["url"], group_id, artifact_id)
-        try:
-            status, body = _repo_http_get(entry, url, TTL_METADATA)
-            if status == 200:
-                xml = body.decode("utf-8", errors="replace")
-                versions = re.findall(r"<version>([^<]+)</version>", xml)
-                if version in versions:
-                    return _VersionInRepos(entry, None)
-                # Omitting 200 is a definitive negative. Do not stop: a later
-                # repo may list the version. Do not clear last_err: a sibling
-                # 401 is not "missing" just because this metadata omitted it.
-                continue
-            if status == 404:
-                continue
-            last_err = _metadata_probe_error(ctx, entry, status)
-        except Exception as e:
-            last_err = _metadata_probe_error(ctx, entry, exc=e)
-    if last_err is not None:
-        return _VersionInRepos(None, last_err)
-    return _VersionInRepos(None, None)
+    """A hit wins over unavailable siblings. A miss needs every response."""
+    metadata = _probe_metadata(group_id, artifact_id, ctx)
+    locations = metadata["_versionSources"].get(version)
+    if locations:
+        return _VersionInRepos(locations[0], None, metadata)
+    return _VersionInRepos(None, metadata["_unknown"], metadata)
 
 
 def fetch_pom(
@@ -9980,7 +9912,7 @@ def resolve_dependency_license(
     result = _license_result(
         group_id, artifact_id, resolved_version, spdx_id, name, url, category, source,
     )
-    _attach_version_provenance(result, metadata, resolved_version)
+    _attach_version_provenance(result, metadata, resolved_version, source_key="versionSource")
     return result
 
 
@@ -13673,206 +13605,100 @@ def _dedup_repos(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     seen = set()
     out = []
     for e in entries:
-        if e["url"] in seen:
+        key = e["url"].rstrip("/")
+        if key in seen:
             continue
-        seen.add(e["url"])
+        seen.add(key)
         out.append(e)
     return out
 
 
-def _gradle_shorthand_entries(block_body: str) -> List[Dict[str, Any]]:
-    """`mavenCentral()` / `google()` / `gradlePluginPortal()` / `mavenLocal()`
-    calls in `block_body`. Callers that have already excised `exclusiveContent`
-    spans pass that excised text so a shorthand wrapped in `forRepository`
-    is not also recorded here without its `filter`."""
-    entries: List[Dict[str, Any]] = []
-    for fn, name, url in _GRADLE_SHORTHANDS:
-        if re.search(r"\b" + fn + r"\s*\(\s*\)", block_body):
-            entries.append({"name": name, "url": url})
-    if re.search(r"\bmavenLocal\s*\(\s*\)", block_body):
-        entries.append({"name": "Maven Local", "url": _maven_local_url()})
-    return entries
-
-
-def _attach_group_filters(entry: Dict[str, Any], filters: List[Dict[str, str]]) -> Dict[str, Any]:
-    if filters:
-        entry["group_filters"] = filters
-    return entry
-
-
-# Block form of the three well-known shorthand accessors. `_find_block` requires
-# `{` after the header, so `google()` is not a block. Word boundaries already
-# stop `maven` from matching `mavenCentral`.
-_SHORTHAND_BLOCK_HEADERS = ("mavenCentral", "google", "gradlePluginPortal")
-
-
-def _shorthand_repo_lookup() -> Dict[str, Tuple[str, str]]:
-    return {fn: (name, url) for fn, name, url in _GRADLE_SHORTHANDS}
-
-
-def _find_next_shorthand_block(
-    content: str, start: int = 0
-) -> Optional[Tuple[str, str, int, int]]:
-    """Earliest ``google { }`` / ``mavenCentral { }`` / ``gradlePluginPortal { }``
-    at or after ``start``. Returns (header, body, header_start, index_past_close)."""
-    best: Optional[Tuple[str, str, int, int]] = None
-    for header in _SHORTHAND_BLOCK_HEADERS:
-        found = _find_block(content, header, start)
-        if not found:
-            continue
-        body, header_start, after = found
-        if best is None or header_start < best[2]:
-            best = (header, body, header_start, after)
-    return best
-
-
-def _shorthand_block_entry(
-    header: str,
-    body: str,
-    extra_filters: Optional[List[Dict[str, str]]] = None,
-) -> Dict[str, Any]:
-    """Map a shorthand block through ``_GRADLE_SHORTHANDS`` and attach nested
-    ``content { }`` filters, OR-merged with any outer ``filter { }`` list."""
-    name, url = _shorthand_repo_lookup()[header]
-    filters: List[Dict[str, str]] = list(extra_filters or [])
-    content_body = _extract_block(body, "content")
-    if content_body is not None:
-        filters.extend(_parse_group_filters(content_body))
-    return _attach_group_filters({"name": name, "url": url}, filters)
-
-
-def _consume_shorthand_blocks(
-    content: str,
-    extra_filters: Optional[List[Dict[str, str]]] = None,
-) -> Tuple[List[Dict[str, Any]], str]:
-    """Record shorthand blocks in source order and return ``content`` with those
-    spans excised, so a later ``google()`` scan does not also record the block."""
-    found_entries: List[Dict[str, Any]] = []
-    spans: List[Tuple[int, int]] = []
-    pos = 0
-    while True:
-        found = _find_next_shorthand_block(content, pos)
-        if not found:
-            break
-        header, body, start, after = found
-        spans.append((start, after))
-        found_entries.append(_shorthand_block_entry(header, body, extra_filters))
-        pos = after
-    return found_entries, _excise_spans(content, spans)
+_REPO_HEADER = re.compile(
+    r"""["']|\b(exclusiveContent|mavenCentral|google|gradlePluginPortal|mavenLocal|maven)\s*([({])"""
+)
+_MAVEN_CALL_URL = re.compile(
+    r"""\s*(?:url\s*=\s*)?(?:uri\s*\(\s*)?["']([^"']+)["']\s*\)(?:\s*\))?\s*"""
+)
+_MAVEN_BLOCK_URL = re.compile(r"""\burl\b\s*(?:=\s*)?(?:uri\s*\(\s*)?["']([^"']+)["']""")
+_MAVEN_BLOCK_NAME = re.compile(r"""\bname\s*(?:=\s*)?["']([^"']+)["']""")
 
 
 def _parse_gradle_repos(block_body: str) -> List[Dict[str, str]]:
-    """Parse a Gradle `repositories { ... }` body into RepoEntry dicts
-    ``{"name", "url"}`` (scope is filled in by the caller). Handles shorthand
-    accessors, explicit `maven("url")` / `maven(url = "url")` calls, and
-    `maven { ... }` blocks (whose URL is extracted from the balanced body via the
-    brace scanner — NOT a brace-naive regex, so `maven { credentials{…}; url=… }`
-    is handled). Also handles the block form of the well-known shorthands
-    ``google { }``, ``mavenCentral { }``, and ``gradlePluginPortal { }``,
-    including inside ``exclusiveContent { forRepository { } }``. A nested
-    ``content { includeGroup(...) }`` / ``includeGroupByRegex(...)`` is captured
-    onto the entry as an optional `group_filters` list (doubled backslashes
-    collapsed by ``_parse_group_filters``). A block with no ``content`` block,
-    or a ``content`` block with none of those calls, stays unfiltered. The
-    ``exclusiveContent { forRepository { maven {...} | google() | google { }
-    | mavenCentral() }; filter {...} }`` form is the same shape. Deduped by
-    URL, declaration order preserved; shorthand blocks are recorded before the
-    call-form scan so a file that contains both ``google()`` and ``google { }``
-    keeps the block entry (and its filters)."""
-    entries: List[Dict[str, Any]] = []
+    """Read declarations in source order across call and block syntax.
 
-    # exclusiveContent is parsed first and its span is excised before the bare
-    # shorthand / maven scans. A `google()` or `google { }` inside `forRepository`
-    # must pick up `filter { }`, not fall through to the unfiltered shorthand scan.
-    exclusive_spans: List[Tuple[int, int]] = []
-    pos = 0
-    while True:
-        found = _find_block(block_body, "exclusiveContent", pos)
-        if not found:
-            break
-        body, start, after = found
-        exclusive_spans.append((start, after))
-        pos = after
-        for_repo_body = _extract_block(body, "forRepository")
-        if for_repo_body is None:
-            continue
-        filter_body = _extract_block(body, "filter")
-        filters = _parse_group_filters(filter_body) if filter_body is not None else []
-        # Block form first, then excise it, so `google { }` is not also recorded
-        # as an unfiltered call-form shorthand. Outer filter { } and nested
-        # content { } are OR-merged onto the same entry.
-        block_entries, for_repo_sans_blocks = _consume_shorthand_blocks(
-            for_repo_body, filters
-        )
-        entries.extend(block_entries)
-        for shorthand in _gradle_shorthand_entries(for_repo_sans_blocks):
-            entries.append(_attach_group_filters(shorthand, filters))
-        maven_pos = 0
+    The first listing wins provenance, so scanning all public shorthands
+    before custom Maven blocks would misattribute a shared version. Consume
+    each balanced block once. A nested exclusiveContent filter applies to
+    its forRepository declarations only.
+    """
+    shorthands = {fn: (name, url) for fn, name, url in _GRADLE_SHORTHANDS}
+    entries: Dict[str, Dict[str, Any]] = {}
+
+    def read(content: str, outer: Optional[List[Dict[str, str]]] = None) -> None:
+        pos = 0
         while True:
-            maven_found = _find_block(for_repo_sans_blocks, "maven", maven_pos)
-            if not maven_found:
-                break
-            maven_body, _mstart, maven_after = maven_found
-            maven_pos = maven_after
-            um = re.search(r"\burl\b\s*(?:=\s*)?(?:uri\s*\(\s*)?[\"']([^\"']+)[\"']", maven_body)
-            if not um:
+            match = _REPO_HEADER.search(content, pos)
+            if not match:
+                return
+            header, opening = match.groups()
+            if not header:
+                pos = _skip_string_literal(content, match.start())
                 continue
-            url = um.group(1)
-            nm = re.search(r"\bname\s*=\s*[\"']([^\"']+)[\"']", maven_body)
-            entry = {"name": nm.group(1) if nm else url, "url": url}
-            entries.append(_attach_group_filters(entry, filters))
-    block_body_sans_exclusive = _excise_spans(block_body, exclusive_spans)
-    # Record shorthand blocks before the call-form scan and excise their spans
-    # so `google { }` is one entry, not also an unfiltered `google()`.
-    shorthand_block_entries, block_body_sans_shorthand = _consume_shorthand_blocks(
-        block_body_sans_exclusive
-    )
-    entries.extend(shorthand_block_entries)
-    entries.extend(_gradle_shorthand_entries(block_body_sans_shorthand))
-    block_body_sans_exclusive = block_body_sans_shorthand
+            pos = match.end()
+            body = ""
+            if opening == "{":
+                body, pos = _scan_balanced(content, pos - 1)
+            if header == "exclusiveContent":
+                # A forRepository contains a declaration, never another
+                # exclusiveContent. Bound recursion even on malformed input.
+                if outer is None:
+                    nested = _extract_block(body, "forRepository")
+                    if nested is not None:
+                        read(nested, _parse_group_filters(_extract_block(body, "filter") or ""))
+                continue
 
-    # Explicit maven("url") and maven(url = "url") (optionally wrapped in uri()).
-    for m in re.finditer(
-        r"\bmaven\s*\(\s*(?:url\s*=\s*)?(?:uri\s*\(\s*)?[\"']([^\"']+)[\"']",
-        block_body_sans_exclusive,
-    ):
-        entries.append({"name": m.group(1), "url": m.group(1)})
+            if header == "maven":
+                if opening == "(":
+                    url_match = _MAVEN_CALL_URL.match(content, pos)
+                    if url_match:
+                        pos = url_match.end()
+                        if content.startswith("{", pos):
+                            body, pos = _scan_balanced(content, pos)
+                else:
+                    url_match = _MAVEN_BLOCK_URL.search(body)
+                if not url_match:
+                    continue
+                url = url_match.group(1)
+                name_match = _MAVEN_BLOCK_NAME.search(body)
+                name = name_match.group(1) if name_match else url
+            elif header == "mavenLocal":
+                name, url = "Maven Local", _maven_local_url()
+            else:
+                name, url = shorthands[header]
 
-    # maven { ... } blocks — extract each balanced body, then find its URL, plus
-    # an optional nested `content { includeGroup(...) }` group filter (#320).
-    pos = 0
-    while True:
-        found = _find_block(block_body_sans_exclusive, "maven", pos)
-        if not found:
-            break
-        body, _start, after = found
-        um = re.search(r"\burl\b\s*(?:=\s*)?(?:uri\s*\(\s*)?[\"']([^\"']+)[\"']", body)
-        if um:
-            url = um.group(1)
-            # Optional `name = "…"` (Kotlin DSL) / `name "…"` — used as the
-            # credential-lookup id (#291). Falls back to the URL when absent
-            # (same as before), so host-based env matching still works.
-            nm = re.search(
-                r"\bname\s*(?:=\s*[\"']([^\"']+)[\"']|[\"']([^\"']+)[\"'])",
-                body,
-            )
-            name = (nm.group(1) or nm.group(2)) if nm else url
-            entry = {"name": name, "url": url}
-            content_body = _extract_block(body, "content")
-            if content_body is not None:
-                filters = _parse_group_filters(content_body)
-                if filters:
-                    entry["group_filters"] = filters
-            entries.append(entry)
-        pos = after
+            entry: Dict[str, Any] = {"name": name, "url": url}
+            filters = list(outer or [])
+            filters.extend(_parse_group_filters(_extract_block(body, "content") or ""))
+            if filters:
+                entry["group_filters"] = filters
+            key = url.rstrip("/")
+            # When the same shorthand appears in both forms, keep its
+            # explicit content filters without moving its place in the list.
+            if key not in entries or (
+                header in shorthands and filters and "group_filters" not in entries[key]
+            ):
+                entries[key] = entry
 
-    return _dedup_repos(entries)
+    read(_strip_gradle_comments(block_body))
+    return list(entries.values())
 
 
 def _parse_maven_repos(pom_xml: str) -> Tuple[List[Dict[str, str]], List[Dict[str, str]]]:
     """Parse a Maven POM into (dependency repos, plugin repos). `<repositories>`
     entries are dependency-scoped, `<pluginRepositories>` entries plugin-scoped.
     Per repo: `<url>` is the URL, `<id>` the name (falling back to the URL)."""
+
+    pom_xml = _strip_xml_comments(pom_xml)
 
     def parse_container(container: str, entry: str) -> List[Dict[str, str]]:
         out: List[Dict[str, str]] = []
@@ -14008,18 +13834,16 @@ def _parent_pom_coords_match(pom_xml: str, parent: Dict[str, Optional[str]]) -> 
 
 
 def _fetch_published_parent_pom(
-    group_id: Optional[str], artifact_id: Optional[str], version: Optional[str]
+    group_id: Optional[str], artifact_id: Optional[str], version: Optional[str],
+    ctx: ResolutionContext,
 ) -> Optional[str]:
-    """GET a parent POM that is not already on disk. Maven Central, then Google
-    Maven. Returns the POM text, or None when the coordinate is incomplete or
-    neither host answers 200. Never raises."""
+    """Resolve missing parent POMs under the same mirror and offline policy."""
     if not group_id or not artifact_id or not version or version.startswith("${"):
         return None
-    rel = f"{group_path(group_id)}/{artifact_id}/{version}/{artifact_id}-{version}.pom"
-    for base in (MAVEN_CENTRAL_URL, GOOGLE_MAVEN_URL):
-        url = base.rstrip("/") + "/" + rel
+    for entry in _repos_for(group_id, artifact_id, ctx):
+        url = _pom_url(entry["url"], group_id, artifact_id, version)
         try:
-            status, body = http_get(url, timeout=HTTP_TIMEOUT_EXTERNAL)
+            status, body = _repo_http_get(entry, url, timeout=HTTP_TIMEOUT_EXTERNAL)
         except Exception:
             continue
         if status == 200 and body:
@@ -14028,7 +13852,7 @@ def _fetch_published_parent_pom(
 
 
 def _resolve_parent_chain_repos(
-    pom_path: str,
+    pom_path: str, ctx: ResolutionContext,
 ) -> Tuple[List[Dict[str, str]], List[Dict[str, str]]]:
     """Walk the parent-POM chain (child -> parent -> grandparent, ...) starting
     from `pom_path`, merging `<repositories>`/`<pluginRepositories>` declared
@@ -14075,7 +13899,7 @@ def _resolve_parent_chain_repos(
                     next_path = parent_path
         if parent_content is None:
             fetched = _fetch_published_parent_pom(
-                parent.get("groupId"), parent.get("artifactId"), parent.get("version")
+                parent.get("groupId"), parent.get("artifactId"), parent.get("version"), ctx,
             )
             if fetched and _parent_pom_coords_match(fetched, parent):
                 parent_content = fetched
@@ -14224,7 +14048,7 @@ def _gradle_included_module_repos(project_root: str, settings_content: str) -> L
             path = os.path.join(module_dir, fname)
             if not os.path.exists(path):
                 continue
-            content = _read_build_file(path)
+            content = _strip_gradle_comments(_read_build_file(path))
             consumed: List[Tuple[int, int]] = []
             for header in _GRADLE_PLUGIN_CONTAINERS:
                 found = _find_block(content, header)
@@ -14236,13 +14060,15 @@ def _gradle_included_module_repos(project_root: str, settings_content: str) -> L
     return entries
 
 
-def discover_repositories(project_root: str) -> Dict[str, List[Dict[str, str]]]:
+def discover_repositories(
+    project_root: str, ctx: Optional[ResolutionContext] = None,
+) -> Dict[str, List[Dict[str, str]]]:
     """Discover project-declared repositories, scoped into plugin vs dependency.
 
     Returns ``{"dependency": [RepoEntry], "plugin": [RepoEntry]}`` where each
     RepoEntry tags itself with ``"scope"``. Gradle is preferred; the POM is read
     only when NO Gradle build/settings file exists (gradle-first / pom-exclusive).
-    Only the project_root build files are read — submodules are out of scope."""
+    Gradle module repositories participate under PREFER_PROJECT."""
     result: Dict[str, List[Dict[str, str]]] = {"dependency": [], "plugin": []}
 
     gradle_files = GRADLE_BUILD_FILES + GRADLE_SETTINGS_FILES
@@ -14262,7 +14088,7 @@ def discover_repositories(project_root: str) -> Dict[str, List[Dict[str, str]]]:
             path = os.path.join(project_root, fname)
             if not os.path.exists(path):
                 continue
-            content = _read_build_file(path)
+            content = _strip_gradle_comments(_read_build_file(path))
             if fname in GRADLE_SETTINGS_FILES:
                 settings_blobs.append(content)
             consumed: List[Tuple[int, int]] = []
@@ -14323,8 +14149,12 @@ def discover_repositories(project_root: str) -> Dict[str, List[Dict[str, str]]]:
             # a child module — real Maven projects commonly declare them in the
             # parent POM and/or an active profile instead (#319).
             profile_deps, profile_plugins = _parse_maven_active_profile_repos(content)
-            parent_deps, parent_plugins = _resolve_parent_chain_repos(pom_path)
             settings_deps, settings_plugins = _load_settings_xml_profile_repos()
+            # Bootstrap parent discovery from the repositories already known.
+            if ctx is None:
+                ctx = _repository_context(project_root)
+            ctx.scoped_repos["dependency"] = _dedup_repos(deps + profile_deps + settings_deps)
+            parent_deps, parent_plugins = _resolve_parent_chain_repos(pom_path, ctx)
             result["dependency"] = _dedup_repos(deps + profile_deps + parent_deps + settings_deps)
             result["plugin"] = _dedup_repos(plugins + profile_plugins + parent_plugins + settings_plugins)
 
@@ -16387,7 +16217,19 @@ def handle_get_latest_version(args: Dict) -> Any:
         raise ValueError("includePrereleases must be a boolean")
     line = line.strip().lower()
     ctx = build_resolution_context(args)
-    metadata = fetch_metadata(group_id, artifact_id, ctx)
+    try:
+        metadata = fetch_metadata(group_id, artifact_id, ctx)
+    except _MetadataUnavailableError as exc:
+        missing = {
+            "groupId": group_id,
+            "artifactId": artifact_id,
+            "line": line,
+            "status": "unknown" if exc.metadata["_unknown"] else "absent",
+        }
+        if exc.metadata["_unknown"]:
+            missing["error"] = str(exc)
+        _attach_version_provenance(missing, exc.metadata, None)
+        return missing
     # Group once per lookup. Only the selected row needs a relocation probe.
     latest_by_line: Dict[str, str] = {}
     for version in metadata["versions"]:
@@ -16403,6 +16245,7 @@ def handle_get_latest_version(args: Dict) -> Any:
         "groupId": group_id,
         "artifactId": artifact_id,
         "line": line,
+        "status": "exists",
         "availableLines": [
             {"line": key, "version": latest_by_line[key]} for key in sorted(latest_by_line)
         ],
@@ -16440,40 +16283,29 @@ def handle_check_version_exists(args: Dict) -> Any:
     ctx = build_resolution_context(args)
     probed = check_version_in_repos(group_id, artifact_id, version, ctx)
     entry = probed.entry
-    if entry:
-        result = {
-            "groupId": group_id,
-            "artifactId": artifact_id,
-            "version": version,
-            "exists": True,
-            # entry["name"] can be the literal repo URL (maven("url") declarations
-            # set name == url), so it goes through the same userinfo redaction as
-            # resolvedFrom.url.
-            "repository": _strip_userinfo(entry["name"]),
-            "resolvedFrom": _to_resolved_from(entry),
-        }
-        stability = classify_version(version)
-        if stability is not None:
-            result["stability"] = stability
-        # #284: a specific version being checked may itself be a relocation stub.
-        relocated_to = check_relocation(group_id, artifact_id, version, ctx)
-        if relocated_to:
-            result["relocatedTo"] = relocated_to
-        return result
-    if probed.error is not None:
-        return {
-            "groupId": group_id,
-            "artifactId": artifact_id,
-            "version": version,
-            "existenceStatus": "unknown",
-            "error": probed.error,
-        }
-    return {
+    result: Dict[str, Any] = {
         "groupId": group_id,
         "artifactId": artifact_id,
         "version": version,
-        "exists": False,
+        "existenceStatus": "exists" if entry else "unknown" if probed.error else "absent",
     }
+    if probed.metadata is not None:
+        _attach_version_provenance(result, probed.metadata, version)
+    if entry:
+        result["exists"] = True
+        result["repository"] = _strip_userinfo(entry["name"])
+        result["resolvedFrom"] = _to_resolved_from(entry)
+        stability = classify_version(version)
+        if stability is not None:
+            result["stability"] = stability
+        relocated_to = check_relocation(group_id, artifact_id, version, ctx)
+        if relocated_to:
+            result["relocatedTo"] = relocated_to
+    elif probed.error is not None:
+        result["error"] = probed.error
+    else:
+        result["exists"] = False
+    return result
 
 
 def handle_check_multiple_dependencies(args: Dict) -> Any:
@@ -17573,6 +17405,7 @@ def _compute_typosquat_risk(
     versions: List[str],
     gated_calls: List[int],
     gated_calls_lock: Optional["threading.Lock"] = None,
+    *, allow_public_search: bool = True,
 ) -> Dict[str, Any]:
     """Heuristic typosquat/popularity signal for an ``exists`` coordinate.
 
@@ -17656,7 +17489,7 @@ def _compute_typosquat_risk(
     # coordinate. Counting per-coordinate instead would silently allow up to
     # 2x the named/documented call budget in exactly the cold-cache/
     # large-batch scenario this cap exists to bound.
-    if "low_version_count" in reasons:
+    if allow_public_search and "low_version_count" in reasons:
         if _reserve_gated_call():
             candidates = search_maven_central(_solr_escape(artifact_id), _SUGGEST_SEARCH_ROWS, use_cache=True)
             for cand in candidates:
@@ -17714,71 +17547,14 @@ def _verify_one(
     gated_calls: List[int],
     gated_calls_lock: Optional["threading.Lock"] = None,
 ) -> Dict[str, Any]:
-    """Verify a single coordinate. Runs its OWN per-repo existence probe (not
-    fetch_metadata's raise, which conflates absent vs unreachable and drops the
-    answering repo). Classifies existence as a tri-state and, only when ABSENT,
-    queries Maven Central for popularity-aware did-you-mean candidates. When
-    EXISTS, additionally computes `typosquatRisk` (#322 Layer 2) -- see
-    `_compute_typosquat_risk`. ``gated_calls`` is the per-batch Solr-call
-    counter shared across the whole `handle_verify_coordinates` invocation;
-    callers must pass a list created fresh at the top of that call.
-    ``gated_calls_lock`` (#400) guards it under the parallel per-coordinate
-    fan-out -- see `_compute_typosquat_risk`."""
-    union_versions = set()
-    first_answering_repo: Optional[str] = None
-    any_200 = False
-    saw_404 = False
-    # Any non-200/non-404 HTTP status (401/403/429/5xx) OR a raised transport
-    # error: the repo MIGHT hold the artifact, so absence cannot be asserted.
-    saw_unverifiable = False
-    for entry in _repos_for(group_id, artifact_id, ctx):
-        url = _metadata_url(entry["url"], group_id, artifact_id)
-        try:
-            # Auth headers attached when credentials resolve for this repo
-            # (#291); public repos stay UA-only. Live every call (no cache) —
-            # same anti-steering contract as before.
-            status, body = _repo_http_get(entry, url)
-        except (urllib.error.URLError, socket.timeout, http.client.InvalidURL):
-            # Transport failure (offline / DNS / read timeout) — verification
-            # unavailable for THIS repo; contributes "unknown", never "absent".
-            # http.client.InvalidURL (NOT a urllib.error.URLError subclass) is
-            # what a userinfo repo URL (https://user:pass@host) raises during
-            # request construction — same fetch_metadata credential-leak class
-            # (#317 security review): without this clause it would escape to
-            # handle_verify_coordinates's outer `except Exception as e: str(e)`
-            # and embed the raw password in the "error" field. Treated as an
-            # ordinary unverifiable-repo transport failure, never stringified.
-            saw_unverifiable = True
-            continue
-        if status == 200:
-            any_200 = True
-            if first_answering_repo is None:
-                first_answering_repo = entry["name"]
-            parsed = _parse_metadata_xml(
-                body.decode("utf-8", errors="replace"), group_id, artifact_id
-            )
-            # UNION versions across EVERY 200-answering repo (matches the #311
-            # cross-repo merge) — a first-hit short-circuit would lose versions a
-            # private repo holds.
-            union_versions.update(parsed["versions"])
-        elif status == 404:
-            saw_404 = True
-        else:
-            # 401/403 (auth required / forbidden) and other non-404 statuses
-            # remain "unknown" — the private repo might hold the artifact.
-            saw_unverifiable = True
-
-    if any_200:
+    """Verify a GA against live metadata and attribute any exact GAV independently."""
+    metadata = _probe_metadata(group_id, artifact_id, ctx, live=True)
+    answering = metadata["_answering"]
+    versions = metadata["versions"]
+    if answering:
         existence_status = "exists"
-    elif saw_404 and not saw_unverifiable:
-        # ABSENT only when EVERY probed repo returned a definitive 404.
-        existence_status = "absent"
     else:
-        existence_status = "unknown"
-
-    versions = sorted(union_versions, key=functools.cmp_to_key(compare_versions))
-    latest = find_bare_stable(versions)
-
+        existence_status = "unknown" if metadata["_unknown"] else "absent"
     result: Dict[str, Any] = {
         "groupId": group_id,
         "artifactId": artifact_id,
@@ -17786,30 +17562,37 @@ def _verify_one(
         "gaExists": existence_status == "exists",
         "likelyHallucination": False,
     }
+    _attach_version_provenance(result, metadata, version)
     if version is not None:
         result["version"] = version
-        # Membership in the UNION (not first-hit): a version present only in the
-        # second answering repo still counts.
-        result["gavExists"] = version in union_versions
-    # Guard against a 200 with an empty <versions> list: latest is None, so
-    # classify_version is never called on None and stability is omitted.
+        matches = metadata["_versionSources"].get(version)
+        if matches:
+            result["gavExists"] = True
+            result["repository"] = matches[0]["name"]
+        elif not metadata["_unknown"]:
+            result["gavExists"] = False
+    elif answering:
+        result["repository"] = answering[0]["name"]
+        result["connectable"] = not answering[0]["is_public_fallback"]
+        if result["connectable"]:
+            result["connectsThrough"] = answering[0]["url"]
+    if existence_status == "unknown":
+        result["error"] = metadata["_unknown"]
+    latest = find_bare_stable(versions)
     if latest:
         result["stability"] = classify_version(latest)
-    if first_answering_repo is not None:
-        # first_answering_repo can be the literal repo URL (maven("url")
-        # declarations set name == url) — same userinfo redaction as resolvedFrom.
-        result["repository"] = _strip_userinfo(first_answering_repo)
 
+    allow_public_search = not _closed_search_mode(ctx)
     if existence_status == "exists":
         # Layer 2 (#322): only ever computed for EXISTS -- never for
         # absent/unknown -- and a SEPARATE field from likelyHallucination,
         # which stays absent-only with no shared code path or threshold.
         result["typosquatRisk"] = _compute_typosquat_risk(
-            group_id, artifact_id, len(union_versions), versions, gated_calls,
-            gated_calls_lock,
+            group_id, artifact_id, len(versions), versions, gated_calls,
+            gated_calls_lock, allow_public_search=allow_public_search,
         )
 
-    if existence_status == "absent":
+    if existence_status == "absent" and allow_public_search:
         req_ga = (group_id + ":" + artifact_id).lower()
         req_a = artifact_id.lower()
         # Escape Solr metacharacters before the token reaches the query so a
@@ -17969,6 +17752,27 @@ _RESOLVED_FROM_SCHEMA: Dict[str, Any] = {
         "viaPublicFallback": {"type": "boolean"},
     },
 }
+_VERSION_SOURCE_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "description": "First repository listing this exact version and all later matches in query order.",
+    "properties": {
+        "repository": {"type": "string"},
+        "alsoFoundIn": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["repository", "alsoFoundIn"],
+}
+_BUILD_ROUTE_PROPERTIES: Dict[str, Any] = {
+    "connectable": {
+        "type": "boolean",
+        "description": "A declared repository serves this coordinate. Ask before editing a build if false.",
+    },
+    "connectsThrough": {
+        "type": "string",
+        "description": "Declared route for the coordinate. Its metadata can lag behind the public listing.",
+    },
+}
+_VERSION_PROVENANCE_PROPERTIES = {"source": _VERSION_SOURCE_SCHEMA, **_BUILD_ROUTE_PROPERTIES}
+_EXISTENCE_SCHEMA = {"type": "string", "enum": ["exists", "absent", "unknown"]}
 _PUBLISHED_SCHEMA: Dict[str, Any] = {
     "type": "array",
     "description": "Raw Maven metadata tags per answering repository, in query order.",
@@ -18042,6 +17846,8 @@ _LICENSE_RESULT_SCHEMA: Dict[str, Any] = {
         "category": {"type": "string"},
         "notes": {"type": "string"},
         "source": {"type": ["string", "null"]},
+        "versionSource": _VERSION_SOURCE_SCHEMA,
+        **_BUILD_ROUTE_PROPERTIES,
         "error": {"type": "string"},
         "resolvedFrom": _RESOLVED_FROM_SCHEMA,
         "published": _PUBLISHED_SCHEMA,
@@ -18055,6 +17861,7 @@ _LICENSE_RESULT_SCHEMA: Dict[str, Any] = {
 _CANDIDATE_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
+        **_VERSION_PROVENANCE_PROPERTIES,
         "version": {"type": "string"},
         "line": {"type": "string"},
         "stability": {
@@ -18073,7 +17880,7 @@ _CANDIDATE_SCHEMA: Dict[str, Any] = {
 TOOLS: List[Dict[str, Any]] = [
     {
         "name": "get_latest_version",
-        "description": "Get the newest eligible version on one line (default: stable release). availableLines lists eligible versions by line. An unavailable line omits latestVersion.",
+        "description": "Get the newest eligible version on one line (default: stable release). availableLines lists eligible versions by line. An unavailable line omits latestVersion. Check status and connectable before suggesting a build edit.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -18098,24 +17905,31 @@ TOOLS: List[Dict[str, Any]] = [
                     "type": "array",
                     "items": {
                         "type": "object",
-                        "properties": {"line": {"type": "string"}, "version": {"type": "string"}},
+                        "properties": {
+                            "line": {"type": "string"},
+                            "version": {"type": "string"},
+                            **_VERSION_PROVENANCE_PROPERTIES,
+                        },
                         "required": ["line", "version"],
                     },
                 },
                 "allVersionsCount": {"type": "integer"},
+                "status": _EXISTENCE_SCHEMA,
+                "error": {"type": "string"},
+                **_VERSION_PROVENANCE_PROPERTIES,
                 "resolvedFrom": _RESOLVED_FROM_SCHEMA,
                 "published": _PUBLISHED_SCHEMA,
                 "repositoryErrors": {"type": "array", "items": _REPOSITORY_ERROR_SCHEMA},
                 "warnings": _WARNINGS_SCHEMA,
                 "relocatedTo": _GAV_SCHEMA,
             },
-            "required": ["groupId", "artifactId", "allVersionsCount", "line", "availableLines"],
+            "required": ["groupId", "artifactId", "status", "line"],
         },
         "annotations": {"readOnlyHint": True, "openWorldHint": True},
     },
     {
         "name": "check_version_exists",
-        "description": "Check if a specific version of a Maven artifact exists in any repository resolved for the project: declared repositories first, then the public Maven Central / Google Maven / Gradle Plugin Portal fallback when the project declares none (see projectPath). An unverifiable lookup omits exists and returns existenceStatus unknown plus error; exists false means every probed repository was a definitive miss.",
+        "description": "Check if a specific version of a Maven artifact exists in any repository resolved for the project: declared repositories first, then one trusted public repository (Central, Google Maven or Gradle Plugin Portal). An unverifiable lookup omits exists and returns existenceStatus unknown plus error; exists false means every probed repository was a definitive miss.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -18134,14 +17948,18 @@ TOOLS: List[Dict[str, Any]] = [
                 "artifactId": {"type": "string"},
                 "version": {"type": "string"},
                 "exists": {"type": "boolean"},
-                "existenceStatus": {"type": "string", "enum": ["unknown"]},
+                "existenceStatus": _EXISTENCE_SCHEMA,
                 "error": {"type": "string"},
                 "stability": {"type": "string"},
                 "repository": {"type": "string"},
+                **_VERSION_PROVENANCE_PROPERTIES,
                 "resolvedFrom": _RESOLVED_FROM_SCHEMA,
+                "published": _PUBLISHED_SCHEMA,
+                "repositoryErrors": {"type": "array", "items": _REPOSITORY_ERROR_SCHEMA},
+                "warnings": _WARNINGS_SCHEMA,
                 "relocatedTo": _GAV_SCHEMA,
             },
-            "required": ["groupId", "artifactId", "version"],
+            "required": ["groupId", "artifactId", "version", "existenceStatus"],
         },
         "annotations": {"readOnlyHint": True, "openWorldHint": True},
     },
@@ -18181,6 +17999,7 @@ TOOLS: List[Dict[str, Any]] = [
                             "artifactId": {"type": "string"},
                             "latestVersion": {"type": "string"},
                             "stability": {"type": "string", "enum": ["stable"]},
+                            **_VERSION_PROVENANCE_PROPERTIES,
                             "resolvedFrom": _RESOLVED_FROM_SCHEMA,
                             "published": _PUBLISHED_SCHEMA,
                             "repositoryErrors": {"type": "array", "items": _REPOSITORY_ERROR_SCHEMA},
@@ -18293,6 +18112,7 @@ TOOLS: List[Dict[str, Any]] = [
                     },
                 },
                 "repositoryUrl": {"type": "string"},
+                **_VERSION_PROVENANCE_PROPERTIES,
                 "resolvedFrom": _RESOLVED_FROM_SCHEMA,
                 "published": _PUBLISHED_SCHEMA,
                 "repositoryErrors": {"type": "array", "items": _REPOSITORY_ERROR_SCHEMA},
@@ -18697,6 +18517,7 @@ TOOLS: List[Dict[str, Any]] = [
                             "latestVersion": {"type": ["string", "null"]},
                             "stability": {"type": ["string", "null"]},
                             "lastPublishedToMaven": {"type": ["string", "null"]},
+                            **_VERSION_PROVENANCE_PROPERTIES,
                             "resolvedFrom": _RESOLVED_FROM_SCHEMA,
                             "published": _PUBLISHED_SCHEMA,
                             "repositoryErrors": {"type": "array", "items": _REPOSITORY_ERROR_SCHEMA},
@@ -19065,7 +18886,12 @@ TOOLS: List[Dict[str, Any]] = [
                             "groupId": {"type": "string"},
                             "artifactId": {"type": "string"},
                             "version": {"type": "string"},
-                            "existenceStatus": {"type": "string", "enum": ["exists", "absent", "unknown"]},
+                            "existenceStatus": _EXISTENCE_SCHEMA,
+                            **_VERSION_PROVENANCE_PROPERTIES,
+                            "resolvedFrom": _RESOLVED_FROM_SCHEMA,
+                            "published": _PUBLISHED_SCHEMA,
+                            "repositoryErrors": {"type": "array", "items": _REPOSITORY_ERROR_SCHEMA},
+                            "warnings": _WARNINGS_SCHEMA,
                             "gaExists": {"type": "boolean"},
                             "gavExists": {"type": "boolean"},
                             "stability": {"type": "string"},

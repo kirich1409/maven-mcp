@@ -704,7 +704,7 @@ class TestFetchedParentPom(unittest.TestCase):
             "<artifactId>child</artifactId></project>"
         )
 
-        def fake_get(url, headers=None, timeout=None):
+        def fake_get(url, headers=None, timeout=None, deadline_monotonic=None):
             if url.endswith("/com/example/parent/1.2.3/parent-1.2.3.pom"):
                 return 200, parent_pom.encode()
             return 404, b""

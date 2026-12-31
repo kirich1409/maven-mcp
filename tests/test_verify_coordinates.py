@@ -18,7 +18,7 @@ import unittest
 import unittest.mock
 import urllib.error
 
-from _helpers import server, mock_urlopen, http_error, temp_project
+from _helpers import ANDROID_REPOSITORIES, server, mock_urlopen, http_error, temp_project
 
 
 def _meta(versions):
@@ -97,10 +97,8 @@ class ExistenceTriStateTest(unittest.TestCase):
         self.assertEqual(item["version"], "2.0")
 
     def test_multi_repo_union_gav_from_second_repo(self):
-        # androidx.* resolves to [Google Maven, Maven Central]. The target version
-        # lives ONLY in the 2nd answering repo -> gavExists true via the union.
-        # repository is the FIRST answering repo (Google Maven).
-        with temp_project({}) as root, _patch_urlopen([
+        # Both repositories answer. Only the second lists the exact version.
+        with temp_project(ANDROID_REPOSITORIES) as root, _patch_urlopen([
             _meta(["1.0.0"]),            # Google Maven: no target
             _meta(["1.5.0", "1.6.0"]),  # Maven Central: holds target
         ]):
@@ -111,7 +109,8 @@ class ExistenceTriStateTest(unittest.TestCase):
         item = out["results"][0]
         self.assertEqual(item["existenceStatus"], "exists")
         self.assertTrue(item["gavExists"])
-        self.assertEqual(item["repository"], "Google Maven")
+        self.assertEqual(item["repository"], "Maven Central")
+        self.assertEqual(item["source"]["repository"], server.MAVEN_CENTRAL_URL)
 
     def test_all_404_absent(self):
         url = server._metadata_url(server.MAVEN_CENTRAL_URL, "com.x", "ghost")
@@ -129,8 +128,8 @@ class ExistenceTriStateTest(unittest.TestCase):
         self.assertEqual(item["suggestions"], [])
         self.assertNotIn("typosquatRisk", item)  # #322: exists-only field
 
-    def _assert_unknown(self, sequence, coord):
-        with temp_project({}) as root, _patch_urlopen(sequence):
+    def _assert_unknown(self, sequence, coord, project=None):
+        with temp_project(project or {}) as root, _patch_urlopen(sequence):
             out = server.handle_verify_coordinates({
                 "dependencies": [coord],
                 "projectPath": root,
@@ -156,13 +155,14 @@ class ExistenceTriStateTest(unittest.TestCase):
         self._assert_unknown([http_error(url, 503)], {"groupId": "com.x", "artifactId": "lib"})
 
     def test_mixed_404_and_503_unknown(self):
-        # Google-group coord -> 2 repos. 404 from one + 503 from the other is a
+        # Project declares 2 repos. 404 from one + 503 from the other is a
         # mix: NOT every repo returned 404, so existence is unknown, not absent.
         g_url = server._metadata_url(server.GOOGLE_MAVEN_URL, "androidx.core", "core")
         c_url = server._metadata_url(server.MAVEN_CENTRAL_URL, "androidx.core", "core")
         self._assert_unknown(
             [http_error(g_url, 404), http_error(c_url, 503)],
             {"groupId": "androidx.core", "artifactId": "core"},
+            ANDROID_REPOSITORIES,
         )
 
     def test_transport_error_unknown(self):

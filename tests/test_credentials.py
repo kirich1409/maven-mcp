@@ -324,12 +324,16 @@ class AuthHeaderAttachmentIntegrationTest(unittest.TestCase):
             return_value={"type": "basic", "username": "alice", "password": "s3cret"},
         ), unittest.mock.patch(
             "urllib.request.urlopen",
-            side_effect=mock_urlopen([(200, _meta(["1.0.0"]))]),
+            side_effect=mock_urlopen([(200, _meta(["1.0.0"])), (200, _meta([]))]),
         ) as urlopen:
             result = server.fetch_metadata("com.acme", "lib", ctx)
         self.assertEqual(result["versions"], ["1.0.0"])
-        headers = _headers_ci(urlopen.call_args.args[0])
+        self.assertEqual(urlopen.call_count, 2)
+        headers = _headers_ci(urlopen.call_args_list[0].args[0])
         self.assertEqual(headers["authorization"], expected)
+        public = urlopen.call_args_list[1].args[0]
+        self.assertTrue(public.full_url.startswith(server.MAVEN_CENTRAL_URL))
+        self.assertNotIn("authorization", _headers_ci(public))
         # Secret must not appear in resolvedFrom / tool-facing fields.
         self.assertNotIn("s3cret", str(result))
         self.assertNotIn("alice", str(result.get("resolvedFrom", {})))
