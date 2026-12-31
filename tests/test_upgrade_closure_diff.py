@@ -709,7 +709,8 @@ class VulnDeltaTest(unittest.TestCase):
         self.assertEqual([item["id"] for item in spy.call_args.args[0]], ["CVE-T"])
         self.assertEqual(classified["targets"][0]["safeUpgrade"], {
             "version": "3.0.0",
-            "fixesAllKnown": True,
+            "fixesAllKnown": False,
+            "verification": "inferred",
         })
         self.assertNotIn("safeUpgrade", classified["targets"][1])
         self.assertEqual(classified["targets"][1]["vulnerabilities"], [])

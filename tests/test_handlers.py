@@ -988,8 +988,7 @@ class TestGetDependencyVulnerabilities(unittest.TestCase):
         self.assertEqual(result["vulnerabilityCount"], 0)
 
     def test_safe_upgrade_synthesized_from_single_fixed_version(self):
-        # #412: exactly one known CVE with a fixed version -> that version IS
-        # the minimum clearing every known vulnerability.
+        # A single boundary is still only an inference until the exact check.
         batch = _osv_batch_bare([["GHSA-xxxx"]])
         full = {
             "id": "GHSA-xxxx",
@@ -1008,12 +1007,11 @@ class TestGetDependencyVulnerabilities(unittest.TestCase):
             })
         result = out["results"][0]
         self.assertEqual(
-            result["safeUpgrade"], {"version": "1.2.3", "fixesAllKnown": True}
+            result["safeUpgrade"], {"version": "1.2.3", "fixesAllKnown": False, "verification": "inferred"}
         )
 
     def test_safe_upgrade_takes_highest_fixed_across_multiple_cves(self):
-        # #412: two CVEs on the same coordinate, fixed at different versions ->
-        # the safe target is the HIGHEST of the two (clears both at once).
+        # Two fixes on one coordinate yield the higher candidate for verification.
         batch = _osv_batch_bare([["GHSA-aaaa", "GHSA-bbbb"]])
         low_fix = {
             "id": "GHSA-aaaa", "summary": "bug A",
@@ -1043,7 +1041,7 @@ class TestGetDependencyVulnerabilities(unittest.TestCase):
             })
         result = out["results"][0]
         self.assertEqual(
-            result["safeUpgrade"], {"version": "1.5.0", "fixesAllKnown": True}
+            result["safeUpgrade"], {"version": "1.5.0", "fixesAllKnown": False, "verification": "inferred"}
         )
 
     def test_safe_upgrade_cannot_synthesize_when_a_cve_has_no_fixed_version(self):
@@ -1098,7 +1096,7 @@ class TestGetDependencyVulnerabilities(unittest.TestCase):
         ]
         with unittest.mock.patch.object(
             server, "query_osv_batch",
-            side_effect=lambda ds: [{**d, "vulnerabilities": []} for d in ds],
+            side_effect=lambda ds, deadline=None: [{**d, "vulnerabilities": []} for d in ds],
         ) as m:
             out = server.handle_get_dependency_vulnerabilities({"dependencies": deps})
         self.assertEqual(len(out["results"]), 100)

@@ -2010,8 +2010,8 @@ class ResolutionContext:
         self.offline = offline
         self.repository_base = repository_base
         self.mirrors = list(mirrors) if mirrors else []
-        # Audit-only wall clock (#41). None on every other handler, so
-        # fetch_metadata keeps the full HTTP_TIMEOUT retry cycle.
+        # Shared wall clock for audits and opt-in fix verification. None
+        # leaves the ordinary HTTP_TIMEOUT retry cycle in place.
         self.tool_deadline = tool_deadline
 
 
@@ -10550,7 +10550,13 @@ def resolve_plugin_marker_implementation(
         return None
     if not version:
         return None
-    pom = fetch_pom(group_id, artifact_id, version, ctx)
+    if ctx.tool_deadline is not None:
+        remaining = ctx.tool_deadline - _now()
+        if remaining <= 0:
+            return None
+        pom = fetch_pom(group_id, artifact_id, version, ctx, deadline_monotonic=time.monotonic() + remaining)
+    else:
+        pom = fetch_pom(group_id, artifact_id, version, ctx)
     if not pom:
         return None
     xml = _strip_xml_comments(pom)
@@ -11535,24 +11541,10 @@ def _vuln_info_from_osv(
 
 
 def _compute_safe_upgrade(vulnerabilities: List[Dict]) -> Optional[Dict[str, Any]]:
-    """Synthesize the minimum version clearing every known CVE (#412).
+    """Infer a boundary from line-matched fixes. Never infer clearance.
 
-    ADVISORY ONLY — a candidate to verify, never a guaranteed-safe pin: fixed
-    versions are self-reported by upstream OSV advisories and can be wrong,
-    stale, or simply unknown for a given CVE. Each ``fixedVersion`` is the
-    line-matched fix on the queried package — the ``fixed`` event of the
-    ECOSYSTEM interval that contains the queried version — not the first
-    ECOSYSTEM ``fixed`` in the document. Reuses those already-extracted strings
-    (query_osv_batch / _extract_fixed_version) and does not scan the raw
-    advisory for a higher first-range fix. The minimum version clearing every
-    known vulnerability on that package and line is the HIGHEST individual
-    fixedVersion across them (a version must be >= every CVE's own fix boundary
-    to clear all of them at once).
-
-    Returns ``None`` when there is nothing to synthesize (no vulnerabilities —
-    the dependency is already clear of every KNOWN CVE, so there is nothing to
-    flag either). Never raises: an unparseable/missing fixed version degrades
-    the result rather than crashing the handler.
+    One advisory's highest fix can land in a later affected interval of
+    another. Preserve that positive evidence even before an exact check.
     """
     if not vulnerabilities:
         return None
@@ -11561,6 +11553,7 @@ def _compute_safe_upgrade(vulnerabilities: List[Dict]) -> Optional[Dict[str, Any
     if missing_details:
         return {
             "fixesAllKnown": False,
+            "verification": "incomplete",
             "reason": "advisory details unavailable for: " + ", ".join(missing_details),
         }
 
@@ -11576,6 +11569,7 @@ def _compute_safe_upgrade(vulnerabilities: List[Dict]) -> Optional[Dict[str, Any
     if unresolved_ids:
         return {
             "fixesAllKnown": False,
+            "verification": "unavailable",
             "reason": "no fixed version known for: " + ", ".join(unresolved_ids),
         }
 
@@ -11590,23 +11584,32 @@ def _compute_safe_upgrade(vulnerabilities: List[Dict]) -> Optional[Dict[str, Any
         # handler over a version string it cannot make sense of.
         return {
             "fixesAllKnown": False,
+            "verification": "incomplete",
             "reason": "could not compare fixed-version strings across known CVEs",
         }
 
-    return {"version": best_version, "fixesAllKnown": True}
+    candidate: Dict[str, Any] = {
+        "version": best_version, "fixesAllKnown": False, "verification": "inferred",
+    }
+    remaining = sorted({
+        v["id"] for v in vulnerabilities
+        if _line_match_still_affected(v.get("_lineMatch"), best_version)
+    })
+    if remaining:
+        candidate["remainingAdvisories"] = remaining
+        candidate["reason"] = "candidate is still inside an affected range"
+    return candidate
 
 
-def query_osv_batch(deps: List[Dict], deadline: Optional[float] = None) -> List[Dict]:
-    """Return one row per GAV in input order, including failed and unsent rows.
-
-    Validate whole chunks before matching IDs to packages. A failed chunk does
-    not invalidate its siblings. Fetch details once per unique ID across chunks.
-    """
+def _query_osv_batch_ids(
+    deps: List[Dict], deadline: Optional[float],
+) -> List[Tuple[Dict, List[Dict]]]:
+    """Validate whole chunks before matching IDs to GAVs, keeping input order."""
     if not deps:
         return []
     cap = _external_capability("osv")
     if cap:
-        return [{**d, "vulnerabilities": [], "capabilityUnavailable": cap} for d in deps]
+        return [({**d, "capabilityUnavailable": cap}, []) for d in deps]
 
     bare_pairs: List[Tuple[Dict, List[Dict]]] = []
     for start in range(0, len(deps), OSV_QUERYBATCH_MAX):
@@ -11619,7 +11622,12 @@ def query_osv_batch(deps: List[Dict], deadline: Optional[float] = None) -> List[
             bare_pairs.extend(({**dep, "capabilityUnavailable": failure}, []) for dep in chunk)
         else:
             bare_pairs.extend(pairs)
+    return bare_pairs
 
+
+def query_osv_batch(deps: List[Dict], deadline: Optional[float] = None) -> List[Dict]:
+    """Hydrate each ID once per batch, keeping failed and unsent GAVs visible."""
+    bare_pairs = _query_osv_batch_ids(deps, deadline)
     ids = [v["id"] for _, vulns in bare_pairs for v in vulns]
     hydrated, missing = _hydrate_osv_vulns(ids, deadline)
     out: List[Dict] = []
@@ -16502,26 +16510,96 @@ def handle_scan_project_dependencies(args: Dict) -> Any:
     return flatten_scan_result(scan)
 
 
+def _verify_safe_upgrades(
+    rows: List[Dict], ctx: Optional["ResolutionContext"], deadline: float,
+) -> None:
+    """Check each distinct inferred GAV once, updating its original rows in place.
+
+    A candidate query needs only the advisory IDs. Do not start a second
+    hydration budget or recursively suggest another version.
+    """
+    by_gav: Dict[Tuple[str, str, str], List[Dict]] = {}
+    for row in rows:
+        candidate = row.get("safeUpgrade")
+        if candidate and candidate.get("verification") == "inferred":
+            dep = row.get("resolvedImplementation") or row
+            key = dep["groupId"], dep["artifactId"], candidate["version"]
+            by_gav.setdefault(key, []).append(row)
+
+    def publication(key: Tuple[str, str, str]) -> Optional[_VersionInRepos]:
+        if ctx is None or _now() >= deadline:
+            return None
+        try:
+            return check_version_in_repos(*key, ctx)
+        except Exception:
+            return _VersionInRepos(None, "publication unknown")
+
+    probes, _ = _map_parallel(list(by_gav), publication, deadline=deadline)
+    published: List[Dict] = []
+    for (group_id, artifact_id, version), probe in zip(by_gav, probes):
+        if probe and probe.entry:
+            published.append({"groupId": group_id, "artifactId": artifact_id, "version": version})
+        for row in by_gav[group_id, artifact_id, version]:
+            candidate = row["safeUpgrade"]
+            if probe and probe.entry:
+                if probe.metadata is not None:
+                    _attach_listing(candidate, probe.metadata, version)
+                else:
+                    candidate["connectable"] = not probe.entry.get("is_public_fallback")
+            elif probe and probe.error is None:
+                candidate.update(verification="unpublished", reason="version not listed in repository scope")
+            else:
+                reason = "publication check reached the deadline" if _now() >= deadline else "publication unknown"
+                candidate.update(verification="incomplete", reason=reason)
+
+    for dep, findings in _query_osv_batch_ids(published, deadline):
+        ids = {v["id"] for v in findings}
+        failure = dep.get("capabilityUnavailable")
+        for row in by_gav[dep["groupId"], dep["artifactId"], dep["version"]]:
+            candidate = row["safeUpgrade"]
+            originals = {v["id"] for v in row["vulnerabilities"]}
+            still_affected = set(candidate.get("remainingAdvisories", []))
+            remaining = still_affected | (originals & ids)
+            new = ids - originals
+            if remaining or not failure:
+                candidate["remainingAdvisories"] = sorted(remaining)
+            if new or not failure:
+                candidate["newAdvisories"] = sorted(new)
+            if failure:
+                candidate.update(verification="incomplete", reason=f"candidate OSV check incomplete ({failure})")
+            elif still_affected - ids:
+                candidate.update(verification="incomplete", reason="candidate OSV check conflicts with affected ranges")
+            else:
+                candidate.update(verification="checked", fixesAllKnown=not ids)
+                if ids:
+                    candidate["reason"] = "OSV reported advisories at this version"
+
+
 def handle_get_dependency_vulnerabilities(args: Dict) -> Any:
     original_deps = args["dependencies"]
+    deadline = _now() + TOOL_DEADLINE if args.get("verifySafeUpgrade") is True else None
     # Keep direct callers within the same network fan-out cap as tools/call.
     if len(original_deps) > MAX_VULN_DEPENDENCIES:
         original_deps = original_deps[:MAX_VULN_DEPENDENCIES]
-    # Only build a ResolutionContext (filesystem read of the project's build
-    # files, see discover_repositories) when at least one requested dependency
-    # is actually a plugin-marker shape — preserves the original zero-FS-I/O,
-    # single-network-call contract for ordinary (non-marker) requests (#290
-    # purity fix: this used to run unconditionally for every caller).
+    # query_osv_batch echoes its input. Extra client fields must never supply
+    # a candidate, implementation identity, or a verification result.
+    original_deps = [
+        {key: dep[key] for key in ("groupId", "artifactId", "version")}
+        for dep in original_deps
+    ]
+    # Ordinary OSV checks have no filesystem or repository I/O. Only markers
+    # and explicitly requested publication checks need a repository context.
     has_marker = any(
         _gradle_plugin_marker_plugin_id(dep["groupId"], dep["artifactId"])
         for dep in original_deps
     )
     ctx: Optional["ResolutionContext"] = None
-    if has_marker:
+    if has_marker or deadline is not None:
         try:
             ctx = build_resolution_context(args)
+            ctx.tool_deadline = deadline
         except Exception:
-            ctx = None  # degrade: markers stay unresolved, queried as-is below
+            ctx = None
 
     # #400: marker resolution is a per-dependency POM fetch — parallelize it
     # the same way as the other batch fan-outs. No new try/except is added
@@ -16537,7 +16615,7 @@ def handle_get_dependency_vulnerabilities(args: Dict) -> Any:
             else None
         )
 
-    resolutions, _partial = _map_parallel(original_deps, _resolve_one)
+    resolutions, _partial = _map_parallel(original_deps, _resolve_one, deadline=deadline)
     query_deps = [
         resolved if resolved else dep
         for dep, resolved in zip(original_deps, resolutions)
@@ -16547,7 +16625,7 @@ def handle_get_dependency_vulnerabilities(args: Dict) -> Any:
     # identical (groupId, artifactId, version) requests before querying OSV —
     # known minor inefficiency, left as a follow-up rather than risking a
     # larger restructure here.
-    raw = query_osv_batch(query_deps)
+    raw = query_osv_batch(query_deps, deadline)
     results = []
     capability: Optional[str] = None
     for i, r in enumerate(raw):
@@ -16557,17 +16635,20 @@ def handle_get_dependency_vulnerabilities(args: Dict) -> Any:
             entry["artifactId"] = original_deps[i]["artifactId"]
             entry["version"] = original_deps[i]["version"]
             entry["resolvedImplementation"] = resolutions[i]
-        entry["vulnerabilities"] = _without_line_match(entry.get("vulnerabilities") or [])
-        entry["vulnerabilityCount"] = len(entry["vulnerabilities"])
+        findings = entry.get("vulnerabilities") or []
+        entry["vulnerabilities"] = _without_line_match(findings)
+        entry["vulnerabilityCount"] = len(findings)
         if not entry.get("capabilityUnavailable"):
-            safe_upgrade = _compute_safe_upgrade(entry["vulnerabilities"])
+            safe_upgrade = _compute_safe_upgrade(findings)
             if safe_upgrade is not None:
                 entry["safeUpgrade"] = safe_upgrade
         if entry.get("capabilityUnavailable") and capability is None:
             capability = entry["capabilityUnavailable"]
         results.append(entry)
     out: Dict[str, Any] = {"results": results}
-    if capability or any(v.get("detailsUnavailable") for row in results for v in row["vulnerabilities"]):
+    if deadline is not None:
+        _verify_safe_upgrades(results, ctx, deadline)
+    if capability or any(row.get("safeUpgrade", {}).get("verification") == "incomplete" for row in results):
         out["partial"] = True
     return _with_capability(out, capability)
 
@@ -17890,6 +17971,22 @@ _VULN_ITEM_SCHEMA: Dict[str, Any] = {
     },
     "required": ["id", "summary", "malicious"],
 }
+_SAFE_UPGRADE_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "version": {"type": "string"},
+        "fixesAllKnown": {"type": "boolean"},
+        "verification": {
+            "type": "string",
+            "enum": ["inferred", "checked", "incomplete", "unpublished", "unavailable"],
+        },
+        "reason": {"type": "string"},
+        **_VERSION_PROVENANCE_PROPERTIES,
+        "remainingAdvisories": {"type": "array", "items": {"type": "string"}},
+        "newAdvisories": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["fixesAllKnown", "verification"],
+}
 # Per-dependency shape built by `_license_result` — shared by
 # get_dependency_license (directly) and referenced for check_license_compliance's
 # per-node rows (which carry a superset of these plus transitive-graph fields).
@@ -18459,11 +18556,16 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "get_dependency_vulnerabilities",
-        "description": "Check dependencies for known vulnerabilities using the OSV.dev database. Each dependency requires a pinned version — OSV lookups are version-specific and version-less coordinates are not queried. An empty vulnerabilities list only indicates no known advisory if that row has no capabilityUnavailable. Invalid or incomplete OSV batches leave the affected coordinates unverified. OSV coverage is incomplete and reporting can lag disclosure. detailsUnavailable means the advisory ID is known but its details could not be loaded. When ≥1 vulnerability is found, a per-dependency safeUpgrade candidate is synthesized from the already-fetched fixed-version data (the highest fixed version across all known CVEs) — ADVISORY ONLY, a candidate to verify, never a guaranteed-safe pin; fixesAllKnown is false when at least one CVE has no known fix.",
+        "description": "Check dependencies for known vulnerabilities using the OSV.dev database. Each dependency requires a pinned version — OSV lookups are version-specific and version-less coordinates are not queried. An empty vulnerabilities list only indicates no known advisory if that row has no capabilityUnavailable. Invalid or incomplete OSV batches leave the affected coordinates unverified. OSV coverage is incomplete and reporting can lag disclosure. detailsUnavailable means the advisory ID is known but its details could not be loaded. safeUpgrade.version is an inferred boundary by default. Set verifySafeUpgrade to check publication and query OSV for the exact candidate. Only a checked candidate with no reported advisories can set fixesAllKnown to true. This is advisory, never a guarantee.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
             "properties": {
+                "verifySafeUpgrade": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Verify candidate publication and exact OSV IDs within the shared tool deadline.",
+                },
                 "dependencies": {
                     "type": "array",
                     "maxItems": 100,
@@ -18497,15 +18599,7 @@ TOOLS: List[Dict[str, Any]] = [
                             "vulnerabilities": {"type": "array", "items": _VULN_ITEM_SCHEMA},
                             "vulnerabilityCount": {"type": "integer"},
                             "resolvedImplementation": _GAV_SCHEMA,
-                            "safeUpgrade": {
-                                "type": "object",
-                                "properties": {
-                                    "version": {"type": "string"},
-                                    "fixesAllKnown": {"type": "boolean"},
-                                    "reason": {"type": "string"},
-                                },
-                                "required": ["fixesAllKnown"],
-                            },
+                            "safeUpgrade": _SAFE_UPGRADE_SCHEMA,
                             "capabilityUnavailable": {"type": "string"},
                         },
                         "required": ["groupId", "artifactId", "version", "vulnerabilities", "vulnerabilityCount"],
@@ -19205,7 +19299,7 @@ TOOLS: List[Dict[str, Any]] = [
                             "vulnerabilities": {"type": "array", "items": {"type": "object"}},
                             "vulnerabilityDelta": {"type": "array", "items": {"type": "object"}},
                             "capabilityUnavailable": {"type": "string"},
-                            "safeUpgrade": {"type": "object"},
+                            "safeUpgrade": _SAFE_UPGRADE_SCHEMA,
                         },
                         "required": ["groupId", "artifactId", "fromVersion", "toVersion"],
                     },

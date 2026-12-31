@@ -135,7 +135,19 @@ Every OSV batch and advisory fetch shares the caller's deadline when one is set.
 
 Missing details leave the vulnerability check incomplete. Keep the finding in the report. Only a complete record without a line-matched fix supports saying the advisory reported no known fix for this version.
 
-When at least one advisory exists, `safeUpgrade` is the highest fixed version already present in those advisories, with `fixesAllKnown`. The model verifies it. The server does not pick it from the catalog.
+When the pin query is complete and has findings, read `safeUpgrade.verification` before using `safeUpgrade.version`. The default check takes the highest line-matched fix from those advisories. This boundary can fall in a later affected interval. A closure target can also report this inference.
+
+| `verification` | Evidence |
+| --- | --- |
+| `inferred` | The advisories supplied a candidate. Publication and the exact candidate have not been checked. |
+| `unavailable` | A complete advisory has no known fix for this line. No version is proposed. |
+| `unpublished` | Repository checks completed without finding this version in scope. |
+| `incomplete` | Details, publication or exact OSV coverage are missing, or the exact query contradicts an affected range. Read `reason` and keep any known IDs. |
+| `checked` | A repository listed this version and the exact OSV query completed. Inspect both ID lists. |
+
+Pass `verifySafeUpgrade: true` and the project's `projectPath` to check publication and query the exact candidate. The original and candidate checks share a 30-second budget and respect offline mode. For plugin markers the candidate belongs to `resolvedImplementation`. The check does not choose a marker version.
+
+`remainingAdvisories` contains original IDs still affecting the candidate. `newAdvisories` contains IDs seen only at the candidate. These lists are complete only for `checked`. An earlier affected range can supply evidence even before verification. Only a checked candidate with both lists empty has `fixesAllKnown: true`. A false value alone does not distinguish an unchecked candidate from a vulnerable one. A published candidate carries its own `source`, `connectable` and, when available, `connectsThrough` under the same rules as version lookup. Always check compatibility and the build separately.
 
 ### `get_vulnerability_paths`
 
