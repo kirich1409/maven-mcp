@@ -132,6 +132,54 @@ class RangeEvidenceTest(unittest.TestCase):
         self.assertEqual(result["providerErrors"], [{"provider": "pom", "reason": "unreachable"}])
         self.assertNotIn("private-secret", json.dumps(result))
 
+    def test_invalid_pom_is_a_provider_failure(self):
+        for pom in (
+            b"<html>Sign in</html>", b"", POM[:-10],
+            b"<project><artifactId>other</artifactId><url>https://github.com/acme/widget</url></project>",
+        ):
+            result = self._changes([(200, pom)])
+            self.assertEqual(result["retrievalStatus"], "unavailable")
+            self.assertEqual(result["providerErrors"], [{"provider": "pom", "reason": "invalidResponse", "status": 200}])
+
+    def test_only_the_project_can_identify_a_source_repository(self):
+        nested = "<url>https://github.com/spdx/license-list-data/blob/main/text/MIT.txt</url>"
+        for section in (
+            f"<licenses><license>{nested}</license></licenses>",
+            f"<profiles><profile><scm>{nested}</scm></profile></profiles>",
+            f"<build><plugin><configuration>{nested}</configuration></plugin></build>",
+            f"<description><![CDATA[<scm>{nested}</scm>]]></description>",
+        ):
+            pom = f"<project>{section}</project>"
+            self.assertIsNone(server.extract_scm_url_from_pom(pom))
+            result = self._changes([(200, pom.encode())])
+            self.assertEqual(result["retrievalStatus"], "missing")
+            self.assertNotIn("repositoryUrl", result)
+            self.assertEqual(result["changes"], [{"version": "2.0"}])
+        self.assertIsNone(server.extract_github_repo_from_pom(
+            "<project><url>https://unrelated.example/github.com/acme/widget</url></project>"
+        ))
+        for field in (
+            f"<url>{REPO}</url>",
+            "<scm><connection>scm:git:git@github.com:acme/widget.git</connection></scm>",
+        ):
+            pom = f"<project><licenses><license>{nested}</license></licenses>{field}</project>"
+            result = self._changes([(200, pom.encode()), _json([{"tag_name": "v2.0", "body": "Fixed."}])])
+            self.assertEqual(result["repositoryUrl"], REPO)
+            self.assertEqual(result["retrievalStatus"], "complete")
+
+    def test_empty_provider_sections_yield_to_actual_release_text(self):
+        for group, html in (
+            ("com.android.tools.build", '<h3 data-text="Android Gradle plugin 2.0">Android Gradle plugin 2.0</h3>'),
+            ("androidx.core", '<article><h3>Version 2.0</h3></article><footer>Last updated 2026</footer>'),
+            ("androidx.core", '<h3>Version 2.0</h3><script>tracker()</script><h2>More links</h2>Other text'),
+        ):
+            result = self._changes([
+                (200, html.encode()), (200, POM), _json([{"tag_name": "2.0", "body": MIGRATION}]),
+            ], group=group)
+            self.assertEqual(result["changes"][0]["body"], MIGRATION)
+            self.assertEqual(result["changes"][0]["provider"], "github-releases")
+            self.assertEqual(result["retrievalStatus"], "complete")
+
     def test_unreadable_provider_payloads_are_failures(self):
         result = self._changes([
             (200, POM), (200, b"<html>not JSON</html>"), BRANCH,

@@ -35,7 +35,8 @@ POM_WITH_SCM_OKHTTP = (
 )
 POM_WITHOUT_SCM = (
     '<?xml version="1.0" encoding="UTF-8"?>'
-    "<project><groupId>com.example</groupId><artifactId>lib</artifactId></project>"
+    # This fixture is shared by several distinct coordinates.
+    "<project><modelVersion>4.0.0</modelVersion></project>"
 )
 
 

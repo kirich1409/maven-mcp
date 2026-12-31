@@ -179,6 +179,8 @@ The caller supplies `fromVersion` (exclusive) and `toVersion` (inclusive). `chan
 
 The server checks AndroidX or AGP documentation where applicable. For remaining gaps it checks GitHub releases and matching headings in `CHANGELOG.md` on the default branch. The corresponding provider names are `androidx`, `agp`, `github-releases` and `github-changelog`. A release outside the range cannot fill a gap. `repositoryUrl` and `changelogUrl` identify the repository or documentation page and the file used. The Maven `source` describes the listing of `toVersion`, separately from the release-note links.
 
+An empty version heading or page footer does not cover a release. When looking for the source repository in a POM, only the project's SCM and home page count. License URLs and plugin examples are ignored. An unreadable or mismatched POM returned with HTTP 200 is a provider error.
+
 | `retrievalStatus` | Meaning |
 | --- | --- |
 | `complete` | Every listed version in the interval has text, including the target, and no lookup failed. |
