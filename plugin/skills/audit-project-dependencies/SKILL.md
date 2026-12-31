@@ -21,6 +21,7 @@ hand.
 1. Call **`audit_project_dependencies`** with:
    - `projectPath` (default: cwd)
    - `includeVulnerabilities` — default `true`
+   - `onlyIssues` — default `false`. Use `true` for a shorter report that keeps incomplete checks and findings.
    - `productionOnly` — default `true` (excludes test-scope dependencies)
    - `includeLicenses` — default `false`; set `true` when the user wants license posture
      in the same report (adds extra POM/GitHub fetches, so it's opt-in)
@@ -36,7 +37,9 @@ hand.
      `uniqueSpdxIds`, `hasProprietaryOrCopyleft`) plus `newLicenseCategories` — categories
      that appear exactly once in the scanned set (e.g. one AGPL dependency in an otherwise
      Apache/MIT tree).
-   - Lead with the `summary` block (`total`, `upgradeable`, `vulnerable`) as the headline, details below. `upgradeable` counts rows with non-empty `candidates`. An `error` row was not checked.
+   - Lead with `summary.total`, `upgradeable`, `vulnerable` and `incomplete`. The last number counts dependencies with at least one incomplete requested check. `summary.incompleteChecks` counts all gaps. Report `summary.disabledChecks` separately. A disabled vulnerability check provides no evidence about advisories.
+   - Show each affected row's `incompleteChecks` and any `error`, `repositoryErrors` or `capabilityUnavailable`. Keep known candidates and findings even when another check failed. A deadline, outage or malformed response leaves coverage incomplete.
+   - With `onlyIssues`, use `summary.withIssues` and `summary.clean` as returned. A dependency can have both an upgrade and incomplete checks. Count it once and limit any clean claim to the checks the caller requested.
 
 3. Follow the same confirm-before-edit discipline as `/check-deps` if the user wants
    updates applied — this skill's job is the combined report, not unattended edits.

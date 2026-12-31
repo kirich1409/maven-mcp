@@ -454,8 +454,15 @@ _FIXTURES = {
             }],
             "warnings": ["declared repo https://nexus.example.com/m2 returned 401"],
             "vulnerabilities": [],
+            "incompleteChecks": ["versions", "vulnerabilities"],
+            "capabilityUnavailable": "invalid_response",
         }],
-        "summary": {"total": 1, "upgradeable": 1, "vulnerable": 0},
+        "partial": True,
+        "capabilityUnavailable": "invalid_response",
+        "summary": {
+            "total": 1, "upgradeable": 1, "vulnerable": 0,
+            "incomplete": 1, "incompleteChecks": 2, "disabledChecks": ["licenses"],
+        },
     },
     "catalog_entry": {
         "alias": "okhttp",
@@ -783,6 +790,7 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
             "<version>1.2.3</version></dependency></dependencies></project>"
         )
         osv = [{
+            "capabilityUnavailable": "truncated",
             "vulnerabilities": [{
                 "id": "GHSA-test",
                 "severity": "HIGH",
@@ -815,8 +823,9 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
         ), unittest.mock.patch.object(
             server, "query_osv_batch", return_value=osv
         ):
-            out = self._dispatch("audit_project_dependencies", {"projectPath": root})
+            out = self._dispatch("audit_project_dependencies", {"projectPath": root, "onlyIssues": True})
         self.assertEqual(out["summary"]["total"], 1)
+        self.assertEqual(out["summary"]["incompleteChecks"], 2)
         self.assertEqual(out["dependencies"][0]["vulnerabilities"][0]["id"], "GHSA-test")
 
     def test_catalog_entry(self):
