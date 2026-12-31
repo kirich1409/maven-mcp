@@ -47,6 +47,8 @@ For example, a private repository may have received a snapshot after a public re
 
 Version tools select lines and compute candidates from the union of the `<versions>` lists. Tags alone never add a candidate or choose a pin. Check `repositoryErrors` and `warnings` alongside the result. If one repository failed, even an empty candidate array describes only the repositories that answered.
 
+An HTTP 200 can still appear in `repositoryErrors`. The server rejects a broken version list or metadata that names a different group or artifact. A rejected document establishes neither publication nor absence and provides no build route. A valid listing from another repository still counts. Without one, a conflicting document leaves the exact version check `unknown` and an attempted `safeUpgrade` verification `incomplete`.
+
 ### `get_latest_version`
 
 Look up one coordinate without a current pin. Optional `line` defaults to `release`. Optional boolean `includePrereleases` defaults to false. The default selects the newest bare stable or equivalent release alias. Opting in includes known prereleases in version order on the release line. Datestamps are excluded.

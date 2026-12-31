@@ -171,6 +171,9 @@ class SafeUpgradeVerificationTest(unittest.TestCase):
         for response, status in (
             (_metadata("4.1"), "unpublished"), ((404, b""), "unpublished"),
             ((403, b"secret"), "incomplete"),
+            ((200, b"<metadata><groupId>other</groupId><artifactId>lib</artifactId>"
+                   b"<versioning><versions><version>4</version></versions></versioning></metadata>"),
+             "incomplete"),
         ):
             with self.subTest(response=response):
                 out, _ = self._run([*_initial(), response])
