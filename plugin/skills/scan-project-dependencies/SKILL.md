@@ -38,6 +38,7 @@ version-freshness or vulnerability checking.
    classpaths. If `mavenIssues` is present, give each `path` and `reason`. Profile activation
    depends on the Maven invocation. Do not describe a partial scan as a complete inventory.
    Name any module that was skipped and keep the rows from modules that were read.
+   When a module names a POM file such as `shared/api.xml`, use that path directly.
    When `version` is null, show `effectiveVersion` if available and name the managing
    POM or imported BOM from `managedBy`. A sibling module can use a different version.
    Keep different `type` and `classifier` values separate even within one module.
