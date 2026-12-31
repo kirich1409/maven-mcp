@@ -117,9 +117,20 @@ These tools do not choose the version. The model names it, then calls the tool. 
 
 ### `get_dependency_changes`
 
-Goal: release notes between two versions the caller names.
+The caller supplies `fromVersion` (exclusive) and `toVersion` (inclusive). `changes[]` keeps every version listed in that interval, even if a provider is unavailable. A row can include a `body`, the release-note text for that exact version, with its `provider` and `releaseUrl`. A link alone can identify a release with no notes.
 
-Returns `fromVersion`, `toVersion`, and `changes[]`. `changes` lists every published version from `fromVersion` exclusive to `toVersion` inclusive. Each item has `version`, `body` when the notes have a section for it, and `releaseUrl` when that section has one. A version with no section is still listed, without `body`. The body is text. The server does not search that text for a bug and does not classify it as a migration or a mechanical bump. The model reads the text.
+The server checks AndroidX or AGP documentation where applicable. For remaining gaps it checks GitHub releases and matching headings in `CHANGELOG.md` on the default branch. The corresponding provider names are `androidx`, `agp`, `github-releases` and `github-changelog`. A release outside the range cannot fill a gap. `repositoryUrl` and `changelogUrl` identify the repository or documentation page and the file used. The Maven `source` describes the listing of `toVersion`, separately from the release-note links.
+
+| `retrievalStatus` | Meaning |
+| --- | --- |
+| `complete` | Every listed version in the interval has text, including the target, and no lookup failed. |
+| `partial` | At least one version has text, but a version or the target is missing, or a provider or repository failed. |
+| `missing` | The lookup found no matching text and reported no provider or repository failure. This includes an empty interval or no discoverable source. |
+| `unavailable` | The server could not establish the version range or a failure left it with no matching text. |
+
+`providerErrors[]` records the provider, `reason` (`http`, `invalidResponse`, `offline`, `unreachable` or `pageLimit`), and HTTP `status` when known. A full page of 100 GitHub releases with gaps after changelog fallback raises `pageLimit`. Older notes may still exist. A `pom` or `github-repository` entry identifies a source discovery failure. A missing file (404) alone is a miss. `repositoryNotFound` means the server could not identify a source. Check `capabilityUnavailable` and `providerErrors` before interpreting it. `error` explains an empty interval or failed metadata request.
+
+The skill reads the text, cites the matching version and link, and decides whether it supports a migration, a concrete caller edit or a version-only change. The tool never emits `notesStatus` or `upgradeEffect` and never widens the search.
 
 ### `get_dependency_vulnerabilities`
 

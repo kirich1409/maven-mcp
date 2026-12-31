@@ -764,7 +764,7 @@ class TestGetDependencyChanges(unittest.TestCase):
     """mirrors src/tools/__tests__/get-dependency-changes.test.ts"""
 
     def test_happy_path_github_releases(self):
-        # fetch_metadata(1) + fetch_pom(1, github SCM) + gh_fetch_releases(1) = 3.
+        # Also check the default-branch file for missing 1.1.0 release notes.
         pom = (
             "<project><scm><url>https://github.com/acme/widget</url></scm>"
             "</project>"
@@ -778,6 +778,8 @@ class TestGetDependencyChanges(unittest.TestCase):
             (200, _meta(["1.0.0", "1.1.0", "1.2.0"])),
             (200, pom.encode("utf-8")),
             (200, _json(releases)),
+            (200, b'{"default_branch":"main"}'),
+            http_error("https://api.github.com/repos/acme/widget/contents/CHANGELOG.md", 404),
         ]
         with _patch_urlopen(responses):
             out = server.handle_get_dependency_changes({
@@ -785,6 +787,8 @@ class TestGetDependencyChanges(unittest.TestCase):
                 "fromVersion": "1.0.0", "toVersion": "1.2.0",
             })
         self.assertEqual(out["repositoryUrl"], "https://github.com/acme/widget")
+        self.assertEqual(out["retrievalStatus"], "partial")
+        self.assertNotIn("providerErrors", out)
         by_version = {c["version"]: c for c in out["changes"]}
         self.assertEqual(set(by_version), {"1.1.0", "1.2.0"})
         # v1.2.0 tag normalized to 1.2.0 and matched -> carries releaseUrl/body.

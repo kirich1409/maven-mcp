@@ -378,7 +378,13 @@ _FIXTURES = {
         "artifactId": "ktor-core",
         "fromVersion": "1.0.0",
         "toVersion": "2.0.0",
-        "changes": [{"version": "2.0.0", "body": "Shipped", "releaseUrl": "https://github.com/ktorio/ktor/blob/main/CHANGELOG.md"}],
+        "retrievalStatus": "complete",
+        "changes": [{
+            "version": "2.0.0",
+            "body": "Shipped",
+            "provider": "github-changelog",
+            "releaseUrl": "https://github.com/ktorio/ktor/blob/main/CHANGELOG.md",
+        }],
         "repositoryUrl": "https://github.com/ktorio/ktor",
         "resolvedFrom": {"url": "https://repo1.maven.org/maven2/", "scope": "dependency", "viaPublicFallback": True},
         "changelogUrl": "https://github.com/ktorio/ktor/blob/main/CHANGELOG.md",
@@ -691,13 +697,21 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
                 server._metadata_url(server.MAVEN_CENTRAL_URL, "io.ktor", "ktor-core"),
                 200, _metadata_xml(["1.0.0", "2.0.0"]),
             )
-            out = self._dispatch("get_dependency_changes", {
+            args = {
                 "groupId": "io.ktor",
                 "artifactId": "ktor-core",
                 "fromVersion": "1.0.0",
                 "toVersion": "2.0.0",
                 "projectPath": root,
-            })
+            }
+            with unittest.mock.patch.object(
+                server, "fetch_metadata", return_value={"versions": ["2.0.0"]},
+            ), unittest.mock.patch.object(server, "_external_capability", return_value="offline"):
+                offline = server.handle_get_dependency_changes(args)
+                empty = server.handle_get_dependency_changes({**args, "fromVersion": "2.0.0"})
+            out = self._dispatch("get_dependency_changes", args, other_responses=[empty, offline])
+        self.assertEqual(out["retrievalStatus"], "partial")
+        self.assertEqual(out["changes"][0]["provider"], "github-changelog")
         self.assertEqual(out["changes"][0]["body"], "Shipped the thing")
         self.assertIn("changelogUrl", out)
 

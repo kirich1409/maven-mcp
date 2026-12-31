@@ -336,6 +336,8 @@ class DependencyChangesImplTest(unittest.TestCase):
             (200, _metadata_xml(["1.0.0", "1.5.0", "2.0.0"])),  # fetch_metadata
             (200, POM_WITH_SCM_KTOR.encode()),  # discover_github_repo (POM SCM)
             (200, json.dumps(releases).encode()),  # gh_fetch_releases
+            (200, b'{"default_branch":"main"}'),
+            http_error("https://api.github.com/repos/ktorio/ktor/contents/CHANGELOG.md", 404),
         ]
         with unittest.mock.patch("urllib.request.urlopen", side_effect=mock_urlopen(responses)):
             result = server._get_dependency_changes_impl(
@@ -346,6 +348,8 @@ class DependencyChangesImplTest(unittest.TestCase):
         self.assertEqual(result["repositoryUrl"], "https://github.com/ktorio/ktor")
         by_version = {c["version"]: c for c in result["changes"]}
         # Range is (1.0.0, 2.0.0] -> 1.5.0 (no release) and 2.0.0 (matched).
+        self.assertEqual(result["retrievalStatus"], "partial")
+        self.assertNotIn("providerErrors", result)
         self.assertEqual(set(by_version), {"1.5.0", "2.0.0"})
         self.assertNotIn("body", by_version["1.5.0"])
         self.assertEqual(by_version["2.0.0"]["body"], "New features")
@@ -380,6 +384,8 @@ class DependencyChangesImplTest(unittest.TestCase):
                 "com.example", "lib", "1.0.0", "2.0.0", empty_ctx()
             )
         self.assertTrue(result["repositoryNotFound"])
+        self.assertEqual(result["retrievalStatus"], "missing")
+        self.assertEqual(result["changes"], [{"version": "2.0.0"}])
         self.assertNotIn("repositoryUrl", result)
 
     def test_no_releases_branch(self):
@@ -400,6 +406,8 @@ class DependencyChangesImplTest(unittest.TestCase):
         self.assertEqual(result["repositoryUrl"], "https://github.com/ktorio/ktor")
         self.assertNotIn("changelogUrl", result)
         self.assertEqual(result["changes"], [{"version": "2.0.0"}])
+        self.assertEqual(result["retrievalStatus"], "missing")
+        self.assertNotIn("providerErrors", result)
         self.assertNotIn("body", result["changes"][0])
 
     def test_release_body_skips_changelog_file(self):
@@ -420,6 +428,7 @@ class DependencyChangesImplTest(unittest.TestCase):
                 "io.ktor", "ktor-core", "1.0.0", "2.0.0", empty_ctx()
             )
         self.assertEqual(len(m.call_args_list), 3)
+        self.assertEqual(result["retrievalStatus"], "complete")
         by_version = {c["version"]: c for c in result["changes"]}
         self.assertEqual(by_version["2.0.0"]["body"], "From releases")
         self.assertNotIn("changelogUrl", result)
@@ -476,6 +485,7 @@ class DependencyChangesImplTest(unittest.TestCase):
                 "io.ktor", "ktor-core", "2.0.0", "3.0.0", empty_ctx()
             )
         self.assertEqual(result["error"], "No versions found between 2.0.0 and 3.0.0")
+        self.assertEqual(result["retrievalStatus"], "missing")
         self.assertEqual(len(m.call_args_list), 1)  # only the metadata fetch
 
     def test_metadata_unavailable_branch(self):
@@ -487,6 +497,7 @@ class DependencyChangesImplTest(unittest.TestCase):
             )
         self.assertIn("error", result)
         self.assertEqual(result["changes"], [])
+        self.assertEqual(result["retrievalStatus"], "unavailable")
 
 
 if __name__ == "__main__":

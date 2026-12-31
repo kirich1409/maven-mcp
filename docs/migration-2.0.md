@@ -57,3 +57,7 @@ Read `compare_dependency_versions.results[]` and `audit_project_dependencies.dep
 No candidate is recommended by the server. Apply [the naming rule](product-behavior.md#naming-rule) before proposing a pin. Read the target coordinate separately when `relocatedTo` is present.
 
 A successful lookup with nothing newer returns `{"candidates":[]}`. A failed lookup returns an error such as `{"error":"HTTP 503"}` and omits the array. Preserve partial results and warnings. Count rows with candidates for an upgradeable count. The audit summary keeps `total`, `upgradeable` and `vulnerable` and drops major, minor and patch totals. Never infer a unique upgrade type from the last candidate.
+
+## Release notes
+
+`get_dependency_changes` keeps version-only rows even when no source was found. Check `retrievalStatus` before drawing conclusions. A `partial` result has usable text with gaps or failures, `missing` means no matching text was found, and `unavailable` means the lookup stopped short. Only `complete` covers every listed version through the target with no reported failure. Cite each row's `provider` and `releaseUrl`. See the [tool contract](tool-contract.md#get_dependency_changes) for diagnostics.
