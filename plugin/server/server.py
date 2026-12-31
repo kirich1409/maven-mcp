@@ -16876,34 +16876,57 @@ def _dedup_resolved_from(audit_deps: List[Dict[str, Any]]) -> Optional[Dict[str,
     return default_rf
 
 
-def _tool_deadline_note() -> str:
-    """The single sentence assigned when only the tool deadline fires.
-
-    Not a Gradle resolution diagnostic. Callers that also have resolution-failure
-    notes must keep both, not replace one with this sentence."""
+def _audit_deadline_note() -> str:
     return (
         f"Stopped early after exceeding the {TOOL_DEADLINE}s tool "
-        f"deadline; some dependencies were not fully processed and are "
-        f"marked with an error noting the skip."
+        f"deadline. Inspect incompleteChecks and errors for skipped work."
     )
 
 
 def _has_audit_issue(entry: Dict[str, Any]) -> bool:
-    """True when an audit_deps entry carries a signal worth surfacing under
-    ``onlyIssues`` (#405): a fetch error, an available upgrade, a known
-    vulnerability, or a license-category signal. audit_project_dependencies
-    does not itself compute dependency conflicts or dead-repository hints
-    (those live in detect_dependency_conflicts / scan_project's
-    deadRepositoryHints) so they are not part of this predicate."""
-    if entry.get("error"):
-        return True
-    if entry.get("candidates"):
-        return True
-    if entry.get("vulnerabilities"):
-        return True
-    if entry.get("signals"):
-        return True
-    return False
+    """A positive finding or an incomplete check keeps the row in onlyIssues."""
+    return any(entry.get(key) for key in (
+        "error", "candidates", "vulnerabilities", "signals",
+        "capabilityUnavailable", "incompleteChecks",
+    ))
+
+
+def _audit_summary(
+    rows: List[Dict], include_vulns: bool, include_licenses: bool,
+) -> Dict[str, Any]:
+    """Record missing requested checks before filtering. The counts may overlap."""
+    disabled = []
+    if not include_vulns:
+        disabled.append("vulnerabilities")
+    if not include_licenses:
+        disabled.append("licenses")
+
+    incomplete = 0
+    check_count = 0
+    for row in rows:
+        gaps = []
+        if "candidates" not in row or row.get("error") or row.get("repositoryErrors"):
+            gaps.append("versions")
+        if include_vulns and (
+            "vulnerabilities" not in row or row.get("capabilityUnavailable")
+        ):
+            gaps.append("vulnerabilities")
+        if include_licenses and (
+            not row.get("currentVersion") or "unknown license" in row.get("signals", [])
+        ):
+            gaps.append("licenses")
+        if gaps:
+            row["incompleteChecks"] = gaps
+            incomplete += 1
+            check_count += len(gaps)
+    return {
+        "total": len(rows),
+        "upgradeable": sum(1 for row in rows if row.get("candidates")),
+        "vulnerable": sum(1 for row in rows if row.get("vulnerabilities")),
+        "incomplete": incomplete,
+        "incompleteChecks": check_count,
+        "disabledChecks": disabled,
+    }
 
 
 _MISSING_PROBE = object()
@@ -16965,9 +16988,7 @@ def handle_audit_project_dependencies(args: Dict) -> Any:
     # every fan-out phase below (metadata, vulnerabilities, licenses) — not a
     # separate budget per phase, since a project large enough to blow through
     # TOOL_DEADLINE in one phase would otherwise just move the same risk to
-    # the next. `partial`/`notes` are only added to the output when the
-    # deadline actually fires (see below) — the common, fast case is
-    # byte-for-byte unchanged.
+    # the next. Keep skipped checks visible even in a filtered report.
     deadline_hit = False
     scan = scan_project(project_path)
     # BOM guessing is the Maven path only. A failed Gradle scan omits
@@ -17221,6 +17242,14 @@ def handle_audit_project_dependencies(args: Dict) -> Any:
                     if resolved:
                         target["resolvedImplementation"] = resolved
 
+    if include_vulns and deadline_hit:
+        # Metadata or marker lookup may have consumed the budget before
+        # querybatch. Keep completed rows untouched, including empty results.
+        for target in audit_deps:
+            if target.get("currentVersion") and "vulnerabilities" not in target:
+                target.setdefault("capabilityUnavailable", "deadline")
+                osv_capability = osv_capability or target["capabilityUnavailable"]
+
     licenses_section: Optional[Dict[str, Any]] = None
     new_license_categories: Optional[List[str]] = None
     if include_licenses:
@@ -17296,15 +17325,10 @@ def handle_audit_project_dependencies(args: Dict) -> Any:
     # over whatever onlyIssues later narrows `dependencies` down to.
     default_resolved_from = _dedup_resolved_from(audit_deps)
 
-    summary = {
-        "total": len(audit_deps),
-        "upgradeable": sum(1 for d in audit_deps if d.get("candidates")),
-        "vulnerable": sum(1 for d in audit_deps if d.get("vulnerabilities")),
-    }
+    summary = _audit_summary(audit_deps, include_vulns, include_licenses)
 
-    # #405: onlyIssues (default false, unchanged output) filters `dependencies`
-    # down to entries carrying a signal, while `summary` still describes the
-    # WHOLE scanned set — the counts above are computed before filtering.
+    # Count the union of findings and gaps rather than adding overlapping
+    # counts. A dependency can have both an upgrade and an unverified check.
     output_deps = audit_deps
     if only_issues:
         output_deps = [d for d in audit_deps if _has_audit_issue(d)]
@@ -17324,31 +17348,23 @@ def handle_audit_project_dependencies(args: Dict) -> Any:
         out["licenses"] = licenses_section
     if new_license_categories is not None:
         out["newLicenseCategories"] = new_license_categories
-    # Forward even when the scan is not partial (exit-0 CONFIG_ERROR). The
-    # deadline note below stays the deadline sentence; a Gradle failure stays
-    # on gradleErrors. If both fire, partial stays true. A successful scan
-    # with neither gradleErrors nor a deadline stays byte-for-byte unchanged.
+    # Preserve scan diagnostics, OSV coverage and deadline notes independently.
     if scan.get("gradleErrors"):
         out["gradleErrors"] = list(scan["gradleErrors"])
     if scan.get("mavenIssues"):
         out["mavenIssues"] = scan["mavenIssues"]
-    if scan.get("partial"):
+    if scan.get("partial") or osv_capability:
         out["partial"] = True
     if resolution_failed:
         resolution_notes = list(scan.get("notes") or [])
         if deadline_hit:
             out["partial"] = True
-            out["notes"] = resolution_notes + [_tool_deadline_note()]
+            out["notes"] = resolution_notes + [_audit_deadline_note()]
         elif resolution_notes:
             out["notes"] = resolution_notes
     elif deadline_hit:
-        # #402: at least one fan-out phase above hit the shared tool-wide
-        # deadline and stopped early — surfaced only in this (rare,
-        # degenerate-batch) case so the common fast path's output shape is
-        # completely unchanged. This assignment stays an assignment: do not
-        # merge it with empty resolution notes.
         out["partial"] = True
-        out["notes"] = [_tool_deadline_note()]
+        out["notes"] = [_audit_deadline_note()]
     return _with_capability(out, osv_capability)
 
 
@@ -18711,7 +18727,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "audit_project_dependencies",
-        "description": "Orchestrates a full dependency audit: scans project build files, returns candidate versions newer than each pin, and optionally queries OSV.dev for vulnerabilities of the pinned versions. Optional includeLicenses adds license categorization, summary, and newLicenseCategories (categories unique in the scanned set). Optional onlyIssues narrows the returned dependencies to only those with a signal (error, non-empty candidates, vulnerability, or license flag); summary always covers the full scanned set.",
+        "description": "Orchestrates a full dependency audit: scans project build files, returns candidate versions newer than each pin, and optionally queries OSV.dev for vulnerabilities of the pinned versions. Optional includeLicenses adds license categorization, summary, and newLicenseCategories (categories unique in the scanned set). Optional onlyIssues keeps findings and incomplete checks. Summary counts cover the full scan. Incomplete counts can overlap with findings. Disabled checks are listed separately.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -18720,13 +18736,15 @@ TOOLS: List[Dict[str, Any]] = [
                 "includeVulnerabilities": {"type": "boolean", "description": "Include OSV vulnerability check (default true)"},
                 "productionOnly": {"type": "boolean", "description": "Exclude test-scope dependencies (default true)"},
                 "includeLicenses": {"type": "boolean", "description": "Include license intelligence (POM/GitHub resolve + category summary). Default false to avoid extra POM fetches."},
-                "onlyIssues": {"type": "boolean", "description": "Return only dependencies with a signal (error, non-empty candidates, vulnerability, or license flag) plus a compact summary. Default false (unchanged full output). Reduces response size on large projects."},
+                "onlyIssues": {"type": "boolean", "description": "Return dependencies with findings or incomplete requested checks. Default false returns the full list. Both modes summarize the entire scan."},
             },
         },
         "outputSchema": {
             "type": "object",
             "properties": {
                 "buildSystem": {"type": "string"},
+                "onlyIssues": {"type": "boolean"},
+                "capabilityUnavailable": {"type": "string"},
                 "dependencies": {
                     "type": "array",
                     "items": {
@@ -18746,6 +18764,11 @@ TOOLS: List[Dict[str, Any]] = [
                             "published": _PUBLISHED_SCHEMA,
                             "repositoryErrors": {"type": "array", "items": _REPOSITORY_ERROR_SCHEMA},
                             "warnings": _WARNINGS_SCHEMA,
+                            "capabilityUnavailable": {"type": "string"},
+                            "incompleteChecks": {
+                                "type": "array",
+                                "items": {"type": "string", "enum": ["versions", "vulnerabilities", "licenses"]},
+                            },
                             "vulnerabilities": {"type": "array", "items": {"type": "object"}},
                         },
                         "required": [
@@ -18761,8 +18784,16 @@ TOOLS: List[Dict[str, Any]] = [
                         "total": {"type": "integer"},
                         "upgradeable": {"type": "integer"},
                         "vulnerable": {"type": "integer"},
+                        "incomplete": {"type": "integer", "description": "Rows with one or more incomplete requested checks."},
+                        "incompleteChecks": {"type": "integer", "description": "Total number of incomplete checks across all rows."},
+                        "disabledChecks": {
+                            "type": "array",
+                            "items": {"type": "string", "enum": ["vulnerabilities", "licenses"]},
+                        },
+                        "withIssues": {"type": "integer", "description": "Rows with findings or incomplete checks, counted once."},
+                        "clean": {"type": "integer", "description": "Rows with no findings and complete requested checks."},
                     },
-                    "required": ["total", "upgradeable", "vulnerable"],
+                    "required": ["total", "upgradeable", "vulnerable", "incomplete", "incompleteChecks", "disabledChecks"],
                 },
             },
             "required": ["buildSystem", "dependencies", "summary"],

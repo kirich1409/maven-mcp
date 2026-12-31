@@ -18,7 +18,7 @@ production dependencies and offer remediation through targeted version updates. 
 
 **Option A (full audit):** call `audit_project_dependencies` with
 `includeVulnerabilities: true` and `productionOnly: true` (unless the user asks to include
-test scopes). Use the per-dependency `vulnerabilities` from the result.
+test scopes). Use the per-dependency `vulnerabilities` from the result. List any row whose `incompleteChecks` includes `vulnerabilities` as unverified. Keep findings that did arrive. Report `summary.incomplete` separately from the vulnerable count because the sets can overlap.
 
 **Option B (vulns only):**
 
