@@ -323,7 +323,10 @@ _FIXTURES = {
                     {"id": "GHSA-xxxx-yyyy-zzzz", "summary": "desc", "url": None, "malicious": False},
                 ],
                 "vulnerabilityCount": 1,
-                "safeUpgrade": {"version": "1.1", "fixesAllKnown": True},
+                "safeUpgrade": {
+                    "version": "1.1", "fixesAllKnown": True, "verification": "checked",
+                    "connectable": True, "remainingAdvisories": [], "newAdvisories": [],
+                },
             },
         ],
     },

@@ -34,14 +34,14 @@ scan.
    (OSSF Malicious Packages convention) — call it out separately and first; recommend
    removing the dependency rather than just tracking the CVE.
 
-   When findings exist, the tool also returns a per-dependency `safeUpgrade` — a
-   synthesized minimum version clearing every known CVE on the queried package and the line
-   that contains the installed version, computed from the same line-matched `fixedVersion`
-   data (ADVISORY ONLY, never a guaranteed-safe pin). Recommend `safeUpgrade.version` only
-   when `fixesAllKnown` is `true`; that version is the fix on the queried package and the line
-   that contains the installed version, not a fix from another line or another artifact. When
-   `fixesAllKnown` is false, a version that fixes every known issue on that package and line
-   is not known — surface `reason` and do not recommend a version.
+   A `safeUpgrade.version` is the highest boundary for the queried package and the line
+   containing the pin. A later affected interval can include it. To evaluate a fix,
+   repeat the check on the original pin with `verifySafeUpgrade: true` and `projectPath`.
+   Report no known advisories at the candidate only when `verification` is `checked`
+   and `fixesAllKnown` is `true`. Separate `remainingAdvisories` from `newAdvisories`.
+   Otherwise include `reason` when present. A public-only listing (`connectable: false`)
+   leaves build access unconfirmed. An implementation fix never selects a plugin marker
+   version. Always check compatibility before recommending an edit.
 
 **Coverage**. Check each row's `capabilityUnavailable` before reporting no findings. A malformed or mismatched OSV batch leaves all its coordinates unverified. Report those coordinates separately and keep findings from successful batches. A `truncated` row may have additional advisories. Keep IDs and malicious flags when `detailsUnavailable` reports a cap, deadline or provider failure. Only say that no fix was reported when the advisory details were actually retrieved.
 

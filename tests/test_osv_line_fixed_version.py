@@ -350,6 +350,7 @@ class SafeUpgradeLineMatchTest(unittest.TestCase):
             result["safeUpgrade"],
             {
                 "fixesAllKnown": False,
+                "verification": "unavailable",
                 "reason": "no fixed version known for: GHSA-ggg2-9786-hwc8",
             },
         )
@@ -361,7 +362,7 @@ class SafeUpgradeLineMatchTest(unittest.TestCase):
         self.assertEqual(result["vulnerabilities"][1]["fixedVersion"], "6.1.21")
         self.assertEqual(
             result["safeUpgrade"],
-            {"version": "6.1.21", "fixesAllKnown": True},
+            {"version": "6.1.21", "fixesAllKnown": False, "verification": "inferred"},
         )
         self.assertNotEqual(result["safeUpgrade"]["version"], "5.3.38")
         self.assertNotEqual(result["safeUpgrade"]["version"], "6.2.8")
@@ -378,7 +379,7 @@ class SafeUpgradeLineMatchTest(unittest.TestCase):
         self.assertEqual(fixes, ["1.9.2", "1.11.10", "1.9.2"])
         self.assertEqual(
             result["safeUpgrade"],
-            {"version": "1.11.10", "fixesAllKnown": True},
+            {"version": "1.11.10", "fixesAllKnown": False, "verification": "inferred"},
         )
         self.assertNotEqual(result["safeUpgrade"]["version"], "2.16.0")
         self.assertNotEqual(result["safeUpgrade"]["version"], "2.15.0")
@@ -535,7 +536,7 @@ class PublicLineMatchStrippedTest(unittest.TestCase):
         self.assertNotIn("_lineMatch", vuln)
         self.assertEqual(
             out["results"][0]["safeUpgrade"],
-            {"version": "6.1.12", "fixesAllKnown": True},
+            {"version": "6.1.12", "fixesAllKnown": False, "verification": "inferred"},
         )
 
     def test_vulnerability_paths_strip_line_match(self):

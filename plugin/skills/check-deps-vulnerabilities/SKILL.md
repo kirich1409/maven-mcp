@@ -70,14 +70,14 @@ When at least one finding exists, ask the user — one question, four options:
    already returned, or fetch `https://api.osv.dev/v1/vulns/{id}` only if more detail is needed.
 4. **Report only** — make no changes.
 
-**Recommended fixed version per package:** use `safeUpgrade.version` from
-`get_dependency_vulnerabilities` only when `fixesAllKnown` is `true`. That version is the
-fix on the queried package and the line that contains the installed version, not a fix
-from another line or another artifact (ADVISORY ONLY, never a guaranteed-safe pin). The
-tool already computes the highest of those line-matched `fixedVersion` strings server-side
-— do not re-derive it by hand. When `safeUpgrade` is absent or `fixesAllKnown` is false,
-a version that fixes every known issue on that package and line is not known; surface
-`reason` when present and list the package under "Manual upgrade required".
+**Evaluate fixes before editing.** Call `get_dependency_vulnerabilities` with
+`verifySafeUpgrade: true`, `projectPath` and the affected original pins. The inferred
+`safeUpgrade.version` comes from the queried package and the line containing the pin.
+The candidate may still be affected. Use it for remediation only when `verification`
+is `checked`, `fixesAllKnown` is `true`, and `connectable` is true. Check compatibility
+and build constraints separately. Report `remainingAdvisories` and `newAdvisories`
+separately. For other outcomes show `reason` when present and list the package under
+"Manual upgrade required". Never copy an implementation fix into a plugin marker pin.
 
 ## Step 4 — Apply updates
 

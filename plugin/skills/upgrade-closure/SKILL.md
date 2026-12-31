@@ -66,16 +66,9 @@ rejects more than one upgrade. `includeLicenses` defaults to true.
      `vulnerabilityDelta` and from `vulnerabilities.remaining`, still labeled
      remaining. Then license `violation`s and every matrix reason that is set:
      `diffReliable` false, `fixesIncomplete`, a target not `landed`,
-     `rewroteVersionless`, `capabilityUnavailable`. When
-     `compare_versions(safeUpgrade.version, toVersion) > 0`, say the confirmed
-     direct version does not clear every known CVE and name that candidate. That
-     compare is against the line-matched `safeUpgrade.version` for the queried
-     package and the line, not clearance by a cross-line numeric win. That
-     compare is `compare_versions`: numeric segments, then stability class, qualifier
-     presence, prerelease ordinals, then a lexical tie-break. Not text order (`1.10`
-     is above `1.9`). An RC and a final release that share a numeric core are not equal. Ask
-     again before editing. Writing that higher version is a new confirm and a
-     new preview.
+     `rewroteVersionless`, `capabilityUnavailable`. Report direct findings on the
+     selected version. A larger fix boundary cannot prove clearance. Ask again
+     before editing a different version and preview that change separately.
    - **`info`** — `added` / `changed` / `removed` counts and the first rows, then
      a decision row for each remaining `MEDIUM`/`LOW`, each `fixed` id, and each
      introduced `MEDIUM`/`LOW`, from `vulnerabilityDelta` and from the closure
@@ -100,12 +93,12 @@ rejects more than one upgrade. `includeLicenses` defaults to true.
    Compared `none`, all-identity `none`, and `unknown` are not "safe" and are not
    "no vulnerabilities".
 
-   `targets[].safeUpgrade` is one extra line on the direct coordinate, labeled
-   advisory. It is not a row per CVE. `safeUpgrade.version` is advisory, is not
-   the version to write, and is only the fix on the queried package and the line
-   that contains the installed version. Name `safeUpgrade.version` only when
-   `fixesAllKnown` is `true`. When `fixesAllKnown` is false, a version that
-   fixes every known issue on that package and line is not known; surface
+   `targets[].safeUpgrade` is a boundary inferred from the queried package and the line
+   containing the pin. To check `safeUpgrade.version`, call `get_dependency_vulnerabilities`
+   on the affected pin with `verifySafeUpgrade: true` and `projectPath`. Only consider
+   a candidate when `verification` is `checked`, `fixesAllKnown` is `true`, and
+   `connectable` is true. Report `remainingAdvisories` and `newAdvisories`
+   separately. When verification is incomplete, show any available
    `reason` and do not name a version.
 
 4. A plugin-marker upgrade comes back as `advisory: unknown` with
