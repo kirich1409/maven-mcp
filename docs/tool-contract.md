@@ -248,7 +248,11 @@ Returns `spdxId`, `name`, `category`, `notes`, and `source` (`pom`, `github`, or
 
 Search a keyword, a field such as `g:io.ktor`, or a `groupId:artifactId` coordinate. A third coordinate segment is ignored. Use `check_version_exists` to check a particular version.
 
+Central receives Solr expressions unchanged. Nexus and Artifactory translate simple field conjunctions such as `g:"io.ktor" AND a:"ktor-core"` into the manager's group and artifact filters. For a portable exact lookup, use `io.ktor:ktor-core`.
+
 `results` lists unique `groupId` and `artifactId` pairs in first-seen index order. `indexLatest` is the index's version hint, when present. On component and file indexes this is the first version encountered. A backend-provided `versionCount` is optional. Only repository metadata can establish the published tags and eligible versions.
+
+Artifactory results require a file matching the Maven artifact and version directories. Metadata files, checksums and signatures advance the search offset without consuming the hit limit. If Central or Artifactory returns an empty page before its reported total, the tool retains earlier hits and sets `truncated: true`.
 
 The server follows index pages until it has `limit` hits (default 10, range 1–100) or reaches the end. `truncated` flags omitted hits or unread pages, including a repeated cursor or the 100-page safety bound. `searchBackend` identifies the index. `searchBackendUnavailable` reports a configuration problem. HTTP 429 sets `capabilityUnavailable` to `rate_limited`, 403 to `blocked`, and other HTTP or transport failures to `unreachable`. Earlier pages survive a later failure. A successful miss has empty `results` without a failure or truncation signal.
 

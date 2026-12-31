@@ -19,6 +19,7 @@ If `observedAt` is present, report the cached observation time. Use the row time
 1. Pass the user's keyword, field query such as `g:io.ktor`, or coordinate to
    **`search_artifacts`**. A `groupId:artifactId:version` query ignores the version.
    To check that exact version, use **`check_version_exists`**.
+   Preserve Solr expressions such as `g:"io.ktor" AND a:"ktor-core"` when supplied.
 
 2. Set `limit` between 1 and 100 (default 10). Include `projectPath` when searching
    in a project. Leave `repositoryType` on `auto` unless the user selects
@@ -26,7 +27,8 @@ If `observedAt` is present, report the cached observation time. Use the row time
 
 3. Show hits in index order. List `groupId:artifactId` and, when provided,
    `indexLatest` and `versionCount`. An omitted count is unknown. A truncated
-   search can have more matches. Offer to raise the limit if appropriate.
+   search can have more matches. An index can also stop returning pages before
+   its advertised total, so a larger limit may still leave gaps.
 
 4. Report `searchBackendUnavailable` as a configuration problem. For
    `capabilityUnavailable`, distinguish throttling (`rate_limited`), a denied
