@@ -14851,6 +14851,7 @@ class _MavenPom(NamedTuple):
     xml: str
     props: Dict[str, str]
     management: str
+    has_profiles: bool
 
 
 def _maven_pom(
@@ -14869,7 +14870,10 @@ def _maven_pom(
     if group and artifact and version and not any("${" in s for s in (group, artifact, version)):
         gav = (group, artifact, version)
     management = dict(_maven_children(sections.get("dependencyManagement", "")))
-    return _MavenPom(path, gav, xml, props, management.get("dependencies", ""))
+    return _MavenPom(
+        path, gav, xml, props, management.get("dependencies", ""),
+        bool(sections.get("profiles", "").strip()),
+    )
 
 
 def _maven_properties(chain: List[_MavenPom]) -> Dict[str, str]:
@@ -14919,6 +14923,7 @@ class _MavenManagement:
         if ctx is not None and ctx.tool_deadline is not None:
             remaining = ctx.tool_deadline - _now()
         self.deadline = time.monotonic() + remaining
+        self._profile_issues: Set[Tuple[str, str]] = set()
         self.files = {path: _maven_pom(sections, path) for path, sections in modules.items()}
         self.reactor: Dict[Tuple[str, str, str], Optional[_MavenPom]] = {}
         self.external: Dict[Tuple[str, str, str], Optional[_MavenPom]] = {}
@@ -15009,6 +15014,18 @@ class _MavenManagement:
         chain = [model or self.files[path]]
         while True:
             child = chain[-1]
+            if child.has_profiles:
+                # A parent outside the reactor or an imported BOM might
+                # contribute management through a profile. Only report a
+                # model after the requested parent identity has matched.
+                source = child.path or ":".join(child.gav or ())
+                if (path, source) not in self._profile_issues:
+                    self._profile_issues.add((path, source))
+                    where = f" in {source}" if source != path else ""
+                    self.issues.append({
+                        "path": path,
+                        "reason": f"Profile activation{where} was not evaluated. Profile declarations were skipped.",
+                    })
             parent = _parse_maven_parent(child.xml)
             if not parent:
                 return chain
@@ -15047,11 +15064,6 @@ def _scan_maven_module(
     issues: List[Dict],
 ) -> None:
     label = os.path.dirname(path) or None
-    if sections.get("profiles", "").strip():
-        issues.append({
-            "path": path,
-            "reason": "Profile activation was not evaluated. Profile declarations were skipped.",
-        })
     props = _maven_properties(chain)
     needed: Set[_MavenManagementKey] = set()
     for dep in _maven_dependencies(sections.get("dependencies", ""), props):

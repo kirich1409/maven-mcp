@@ -112,6 +112,61 @@ class MavenScopeTest(unittest.TestCase):
         self.assertNotIn("effectiveVersion", scan["dependencies"][1])
         self.assertEqual([d.get("currentVersion") for d in audit["dependencies"]], ["1.0", None])
 
+    def test_parent_outside_the_reactor_reports_profile_activation_on_the_consumer(self):
+        profile = (
+            "<profiles><profile><id>std</id><activation><activeByDefault>true</activeByDefault></activation>"
+            + _management(_dependency("1.5")) + "</profile></profiles>"
+        )
+        files = {
+            "pom.xml": _project(_gav("root"), _modules("app")),
+            "app/pom.xml": _project(
+                _parent("base", "../base/pom.xml"), _gav("app"), _dependencies(_dependency()),
+            ),
+            "base/pom.xml": _project(_gav("base"), profile),
+        }
+        with temp_project(files) as root:
+            scan, audit = _scan_and_audit(root)
+        for out in (scan, audit):
+            self.assertTrue(out["partial"])
+            self.assertEqual(len(out["mavenIssues"]), 1)
+            issue = out["mavenIssues"][0]
+            self.assertEqual(issue["path"], "app/pom.xml")
+            self.assertIn("Profile activation in base/pom.xml", issue["reason"])
+            self.assertNotIn("effectiveVersion", out["dependencies"][0])
+            self.assertNotIn("currentVersion", out["dependencies"][0])
+
+    def test_imported_bom_profiles_are_reported_without_evaluating_them(self):
+        pom = _project(_management(_bom("bom")), _dependencies(_dependency()))
+        bom = _project(
+            _gav("bom"), _management(_dependency("1.0")),
+            "<profiles><profile><id>other</id>", _management(_dependency("2.0")), "</profile></profiles>",
+        )
+        with temp_project({"pom.xml": pom}) as root, unittest.mock.patch.object(
+            server, "locate_pom", return_value=bom
+        ):
+            scan, audit = _scan_and_audit(root)
+            _, filtered = _scan_and_audit(root, only_issues=True)
+        for out in (scan, audit, filtered):
+            self.assertTrue(out["partial"])
+            self.assertEqual(out["mavenIssues"][0]["path"], "pom.xml")
+            self.assertIn("Profile activation in g:bom:1", out["mavenIssues"][0]["reason"])
+        for out in (scan, audit):
+            row = next(r for r in out["dependencies"] if r["artifactId"] == "lib")
+            self.assertEqual(row["effectiveVersion"], "1.0")
+
+    def test_profile_in_a_rejected_relative_parent_is_not_a_coverage_gap(self):
+        files = {
+            "pom.xml": _project(_gav("root"), _modules("app")),
+            "app/pom.xml": _project(_parent("actual", "../wrong.xml"), _gav("app"), _dependencies(_dependency())),
+            "wrong.xml": _project(_gav("unrelated"), "<profiles><profile><id>unused</id></profile></profiles>"),
+        }
+        with temp_project(files) as root, unittest.mock.patch.object(
+            server, "locate_pom", return_value=_project(_gav("actual"), _management(_dependency("1.0"))),
+        ):
+            for out in _scan_and_audit(root):
+                self.assertNotIn("partial", out)
+                self.assertEqual(out["dependencies"][0]["effectiveVersion"], "1.0")
+
     def test_snippets_keep_all_direct_entries(self):
         pair = _dependency("1") + _dependency("2")
         for content in (pair, _dependencies(pair)):
