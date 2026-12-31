@@ -12222,12 +12222,13 @@ def _search_index(
     hits: List[Dict] = []
     result: Dict[str, Any] = {"results": hits, "searchBackend": backend, "truncated": False}
     seen: Set[Tuple[str, str]] = set()
-    # Solr's implicit first page is offset zero. An empty page with a
-    # positive numFound must stop as truncated instead of repeating it.
-    cursors: Set[str] = {"0"} if backend == "central" else set()
+    # The initial cursor denotes offset zero on numeric indexes. A Nexus
+    # continuation token of "0" is opaque and can identify the next page.
+    initial = "0" if backend in ("central", "artifactory") else ""
+    cursors: Set[str] = set()
     cursor = ""
     while True:
-        cursors.add(cursor)
+        cursors.add(cursor or initial)
         try:
             status, body = fetch(cursor)
         except (OSError, http.client.HTTPException):
@@ -12270,6 +12271,22 @@ def _search_index(
     return result
 
 
+def _next_search_offset(
+    cursor: str, size: int, total: Any, start: Any, *, full_page: bool = False,
+) -> str:
+    """Advance by raw index rows, including duplicates and non-artifacts.
+
+    An unexpected start or an empty page before the advertised end returns
+    the current offset. The shared loop marks a repeated cursor truncated.
+    """
+    offset = int(cursor or 0)
+    if type(start) is int and start != offset:
+        return str(offset)
+    end = offset + size
+    more = end < total if type(total) is int else full_page
+    return str(end) if more else ""
+
+
 def _central_search(
     query: str, limit: int, *, use_cache: bool = True, single_page: bool = False,
 ) -> Dict[str, Any]:
@@ -12289,10 +12306,7 @@ def _central_search(
             _index_hit(d.get("g"), d.get("a"), d.get("latestVersion"), d.get("versionCount"))
             for d in docs if isinstance(d, dict)
         ]
-        end = int(cursor or 0) + len(docs)
-        total = response.get("numFound")
-        more = type(total) is int and end < total
-        return rows, str(end) if more else ""
+        return rows, _next_search_offset(cursor, len(docs), response.get("numFound"), response.get("start"))
 
     return _search_index("central", limit, fetch, parse, single_page=single_page)
 
@@ -12525,10 +12539,16 @@ def _search_auth_headers(base_url: str) -> Dict[str, str]:
     return _repo_request_headers(entry)
 
 
+_SEARCH_MAVEN_ID = re.compile(r"[A-Za-z0-9_.-]+")
+
+
 def _parse_gav_query(query: str) -> Tuple[Optional[str], Optional[str]]:
     """Recognize a GA or GAV, leaving single-letter index fields intact."""
-    parts = [part.strip() for part in query.split(":")]
+    parts = [part.strip() for part in query.split(":", 3)]
     if len(parts) not in (2, 3) or not all(parts):
+        return None, None
+    # A two-field Solr expression also contains two colons.
+    if not all(_SEARCH_MAVEN_ID.fullmatch(part) for part in parts[:2]):
         return None, None
     if len(parts) == 2 and len(parts[0]) == 1 and parts[0].isalpha():
         return None, None
@@ -12536,14 +12556,17 @@ def _parse_gav_query(query: str) -> Tuple[Optional[str], Optional[str]]:
 
 
 def _search_filters(query: str) -> Dict[str, str]:
-    """Parse once for all backends. Coordinate lookups ignore the version."""
+    """Translate a coordinate or simple field conjunction into manager filters."""
     group, artifact = _parse_gav_query(query)
     if group and artifact:
         return {"g": group, "a": artifact}
-    field = re.fullmatch(r'([a-zA-Z]):\s*"?([^":]+)"?', query.strip())
-    if field:
-        return {field[1]: field[2].strip()}
-    return {}
+    filters = {}
+    for clause in re.split(r"(?<=\s)AND(?=\s)", query):
+        field = re.fullmatch(r'([a-zA-Z]):\s*(?:"([^":]+)"|([^":\s]+))', clause.strip())
+        if not field or field[1] in filters:
+            return {}
+        filters[field[1]] = field[2] or field[3]
+    return filters
 
 
 def search_nexus(
@@ -12585,14 +12608,44 @@ def search_nexus(
     return _search_index("nexus", limit, fetch, parse)
 
 
+def _artifactory_artifact(parts: List[str]) -> Optional[Tuple[str, str, str]]:
+    """Validate a Maven-layout file below an Artifactory repository root."""
+    if len(parts) < 4 or any(part in ("", ".", "..") or "/" in part or "\\" in part for part in parts):
+        return None
+    if not all(_SEARCH_MAVEN_ID.fullmatch(part) for part in parts[:-2]):
+        return None
+    artifact, version, name = parts[-3:]
+    # AQL also returns metadata under group/artifact and checksums beside
+    # the binaries. Neither identifies a versioned artifact on its own.
+    if name.startswith("maven-metadata") and name.endswith(".xml"):
+        return None
+    if name.endswith((".asc", ".md5", ".sha1", ".sha256", ".sha512", ".lastUpdated")):
+        return None
+    stem = f"{artifact}-{version}"
+    if not name.startswith(stem):
+        # A deployed snapshot may replace SNAPSHOT with a timestamp and
+        # build number in the file while retaining the base version path.
+        stem = f"{artifact}-{version.removesuffix('SNAPSHOT')}"
+        if not version.endswith("-SNAPSHOT") or not name.startswith(stem):
+            return None
+        build = re.match(r"[0-9]{8}\.[0-9]{6}-[0-9]+", name[len(stem):])
+        if not build:
+            return None
+        stem += build[0]
+    suffix = name[len(stem):]
+    if not suffix.startswith((".", "-")) or "." not in suffix or suffix.endswith("."):
+        return None
+    return ".".join(parts[:-3]), artifact, version
+
+
 def _parse_artifactory_storage_uri(uri: str) -> Optional[Tuple[str, str, str]]:
     """Extract (groupId, artifactId, version) from an Artifactory storage/download URI."""
     if not uri:
         return None
     try:
-        path = urllib.parse.urlsplit(uri).path or uri
+        path = urllib.parse.urlsplit(uri).path
     except ValueError:
-        path = uri
+        return None
     # .../repoKey/group/path/artifact/version/file
     # Strip /artifactory/api/storage/ or /artifactory/
     for marker in ("/api/storage/", "/artifactory/"):
@@ -12600,17 +12653,10 @@ def _parse_artifactory_storage_uri(uri: str) -> Optional[Tuple[str, str, str]]:
         if idx >= 0:
             path = path[idx + len(marker) :]
             break
-    parts = [p for p in path.split("/") if p]
-    if len(parts) < 4:
-        return None
-    # parts[0] = repoKey; then group dirs...; artifactId; version; filename
-    version = parts[-2]
-    artifact_id = parts[-3]
-    group_parts = parts[1:-3]
-    if not group_parts:
-        return None
-    group_id = ".".join(group_parts)
-    return group_id, artifact_id, version
+    # Drop the repository key. Decode each segment independently so an
+    # escaped slash cannot shift the coordinate boundaries.
+    parts = path.lstrip("/").split("/")[1:]
+    return _artifactory_artifact([urllib.parse.unquote(part) for part in parts])
 
 
 def search_artifactory(
@@ -12650,21 +12696,24 @@ def search_artifactory(
                 continue
             if gavc:
                 uri = item.get("uri") or item.get("downloadUri") or item.get("downloadUrl")
+                parsed = _parse_artifactory_storage_uri(uri) if isinstance(uri, str) else None
             else:
-                uri = "/api/storage/{}/{}/{}".format(
-                    item.get("repo") or "repo", item.get("path") or "", item.get("name") or "",
-                )
-            parsed = _parse_artifactory_storage_uri(uri) if isinstance(uri, str) else None
+                path, name = item.get("path"), item.get("name")
+                if not isinstance(path, str) or not isinstance(name, str):
+                    continue
+                parsed = _artifactory_artifact([*path.strip("/").split("/"), name])
             if parsed:
                 group, artifact, version = parsed
                 rows.append(_index_hit(group, artifact, version, item.get("versionCount")))
         # Use the count of raw index entries, never the number of unique GAs.
         # A regular GAVC response has no continuation. AQL exposes range.total.
         page_range = data.get("range")
-        total = page_range.get("total") if isinstance(page_range, dict) else None
-        end = int(cursor or 0) + len(items)
-        more = end < total if type(total) is int else not gavc and len(items) == page_size
-        return rows, str(end) if items and more else ""
+        if not isinstance(page_range, dict):
+            page_range = {}
+        return rows, _next_search_offset(
+            cursor, len(items), page_range.get("total"), page_range.get("start_pos"),
+            full_page=not gavc and len(items) == page_size,
+        )
 
     return _search_index("artifactory", limit, fetch, parse)
 
@@ -12686,9 +12735,10 @@ def search_artifacts_with_backend(
     if backend == "central" or (backend == "auto" and not _closed_search_mode(ctx)):
         if ctx.offline:
             return unavailable("Maven Central Solr unreachable in offline mode")
-        filters = _search_filters(query)
-        if "g" in filters and "a" in filters:
-            query = 'g:"%s" AND a:"%s"' % (_solr_escape(filters["g"]), _solr_escape(filters["a"]))
+        # Solr already understands its own field syntax and operators.
+        group, artifact = _parse_gav_query(query)
+        if group and artifact:
+            query = 'g:"%s" AND a:"%s"' % (_solr_escape(group), _solr_escape(artifact))
         return _central_search(query, limit)
 
     base = _search_manager_base(ctx)

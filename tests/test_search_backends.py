@@ -188,6 +188,25 @@ class NexusSearchTest(unittest.TestCase):
 
 
 class ArtifactorySearchTest(unittest.TestCase):
+    def test_storage_paths_require_an_artifact_file_and_allow_deployed_snapshots(self):
+        root = ARTIFACTORY_BASE + "/com/acme/lib/"
+        for path in (
+            "maven-metadata.xml", "maven-metadata.xml.sha256", "1.0/README.txt",
+            "1.0/lib-1.0.jar.sha1", "1.0/lib-1.0.pom.asc", "1.0/lib-2.0.jar",
+            "1.0/other-1.0.jar", "1%2F2/lib-1%2F2.jar",
+        ):
+            with self.subTest(path=path):
+                self.assertIsNone(server._parse_artifactory_storage_uri(root + path))
+        for path, version in (
+            ("1.0/lib-1.0-sources.jar", "1.0"),
+            ("1.0%2B2/lib-1.0%2B2.pom", "1.0+2"),
+            ("1.0-SNAPSHOT/lib-1.0-20260101.123456-3-tests.jar", "1.0-SNAPSHOT"),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(
+                    server._parse_artifactory_storage_uri(root + path), ("com.acme", "lib", version),
+                )
+
     def test_gavc_maps_storage_uris(self):
         body = {
             "results": [
@@ -302,6 +321,24 @@ class IndexPageTest(unittest.TestCase):
         self.assertTrue(out["truncated"])
         self.assertNotIn("capabilityUnavailable", out)
 
+    def test_central_page_bound_counts_the_initial_page_exactly_once(self):
+        for total in (2, 3):
+            pages = [(200, _json({"response": {
+                "docs": [{"g": "example", "a": name}], "numFound": total,
+            }})) for name in ("a", "b")]
+            with self.subTest(total=total), unittest.mock.patch.object(server, "_MAX_SEARCH_PAGES", 2):
+                out, calls = self._search("central", pages, limit=3)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual([row["artifactId"] for row in out["results"]], ["a", "b"])
+                self.assertEqual(out["truncated"], total == 3)
+
+    def test_zero_is_an_opaque_nexus_token(self):
+        pages = [(200, _json({"items": [], "continuationToken": "0"})),
+                 (200, _json({"items": [{"group": "g", "name": "a"}]}))]
+        out, calls = self._search("nexus", pages)
+        self.assertEqual(self._params(calls[1])["continuationToken"], ["0"])
+        self.assertFalse(out["truncated"])
+
     def test_nexus_continuation_is_opaque_and_counts_unique_coordinates(self):
         first = {"group": "g", "name": "a", "version": "0.9-RC1", "versionCount": 12}
         token = "x+/=&?z"
@@ -349,6 +386,59 @@ class IndexPageTest(unittest.TestCase):
         limited, calls = self._search("artifactory", pages[:1], limit=1)
         self.assertTrue(limited["truncated"])
         self.assertEqual(len(calls), 1)
+
+    def test_aql_metadata_never_displaces_the_first_artifact(self):
+        metadata = {"repo": "libs", "path": "com/squareup/okhttp3/okhttp", "name": "maven-metadata.xml"}
+        jar = {"repo": "libs", "path": "com/squareup/okhttp3/okhttp/4.12.0", "name": "okhttp-4.12.0.jar"}
+        for parts in (([metadata, jar],), ([metadata], [jar])):
+            pages = [(200, _json({"results": part, "range": {"total": 2}})) for part in parts]
+            with self.subTest(pages=len(parts)):
+                out, calls = self._search("artifactory", pages, limit=1)
+                self.assertEqual(len(calls), len(parts))
+                if len(parts) == 2:
+                    self.assertIn(b".offset(1)", calls[1].data)
+                self.assertEqual(out["results"], [{
+                    "groupId": "com.squareup.okhttp3", "artifactId": "okhttp", "indexLatest": "4.12.0",
+                }])
+                self.assertFalse(out["truncated"])
+
+    def test_aql_empty_page_before_total_keeps_seen_rows_and_marks_truncation(self):
+        first = {"results": [{"path": "org/example/lib/1", "name": "lib-1.jar"}], "range": {"total": 4}}
+        empty = {"results": [], "range": {"total": 4}}
+        for parts in ((empty,), (first, empty)):
+            with self.subTest(pages=len(parts)):
+                out, calls = self._search("artifactory", [(200, _json(p)) for p in parts])
+                self.assertEqual(len(calls), len(parts))
+                self.assertEqual(len(out["results"]), len(parts) - 1)
+                self.assertTrue(out["truncated"])
+                self.assertNotIn("capabilityUnavailable", out)
+
+    def test_repeated_numeric_page_is_incomplete_even_when_total_would_be_reached(self):
+        for backend, page in (
+            ("central", {"response": {"docs": [{"g": "g", "a": "a"}], "start": 0, "numFound": 2}}),
+            ("artifactory", {"results": [{"path": "g/a/1", "name": "a-1.jar"}],
+                             "range": {"start_pos": 0, "total": 2}}),
+        ):
+            with self.subTest(backend=backend):
+                out, calls = self._search(backend, [(200, _json(page))] * 2)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(len(out["results"]), 1)
+                self.assertTrue(out["truncated"])
+
+    def test_solr_expressions_stay_intact_and_simple_conjunctions_map_to_manager_fields(self):
+        for query in ('g:"io.ktor" AND a:"ktor-core"', 'a:ktor-core AND g:io.ktor', 'g:one OR g:two'):
+            with self.subTest(query=query):
+                self.assertEqual(server._parse_gav_query(query), (None, None))
+                _, calls = self._search("central", [(200, _json({"response": {"docs": []}}))], query=query)
+                self.assertEqual(self._params(calls[0])["q"], [query])
+                if " OR " in query:
+                    self.assertEqual(server._search_filters(query), {})
+                    continue
+                _, nexus = self._search("nexus", [(200, _json({"items": []}))], query=query)
+                self.assertEqual(self._params(nexus[0])["maven.groupId"], ["io.ktor"])
+                self.assertEqual(self._params(nexus[0])["maven.artifactId"], ["ktor-core"])
+                _, art = self._search("artifactory", [(200, _json({"results": []}))], query=query)
+                self.assertEqual(self._params(art[0]), {"g": ["io.ktor"], "a": ["ktor-core"]})
 
     def test_managers_and_central_parse_ga_gav_and_group_fields_consistently(self):
         for backend, page in (
