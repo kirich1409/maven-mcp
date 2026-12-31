@@ -62,6 +62,9 @@ Report `relocatedTo` for the inspected version. A redirect inside `resolvedImple
 
 ## Fallback (MCP unavailable only)
 
+Respect offline settings and configured service endpoints. If public access is
+disabled and no approved provider is available, mark the check incomplete and stop.
+
 If the tool cannot be called: fetch public `maven-metadata.xml` + POM, then unauthenticated
 GitHub REST (`/repos`, `/releases`, search issues). Do **not** put `GITHUB_TOKEN` on a
 command line or in WebFetch headers. Note that project-private repos are skipped.

@@ -42,5 +42,6 @@ If `observedAt` is present, report the cached observation time. Use the row time
 
 ## Fallback (MCP unavailable only)
 
-Fetch `maven-metadata.xml` per artifact from public repos and pick the highest stable
-version from each. Skips project-declared private repos.
+Follow the fallback in `/latest-version` separately for each artifact. Keep the
+newest bare stable when available and show failed lookups individually. Respect
+the project's offline and mirror settings.

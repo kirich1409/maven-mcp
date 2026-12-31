@@ -362,16 +362,16 @@ spotless violation, `requiresCompileSdk`, `requiresMinSdk`.
 ## Constraints and non-goals
 
 - Major version bumps require explicit per-entry confirmation.
-- Step 1 stays direct: `audit_project_dependencies` is first-level production dependencies, not the closure. The closure preview runs only after confirm, for the library batch, and is not a safety verdict.
+- Step 1 stays direct: `audit_project_dependencies` is first-level production dependencies, not the closure. The closure preview runs only after confirm, for the confirmed upgrades, including markers. It cannot certify safety.
 - The write hooks do not call `compare_upgrade_closure`. Do not add that call.
 - The server does not name a version. Name one only by the rule in Step 2. A known prerelease stays a candidate row. Do not treat omitted `stability` as stable.
-- Gradle resolution in step 1 needs `gradlew`. Maven projects are in scope: `audit_project_dependencies` still returns their rows, and the no-wrapper preview is one POM-graph call, or no call when the batch is larger or no library upgrade remains. The Gradle wrapper path stays on Gradle and does not fall back to the POM graph.
+- Gradle resolution in step 1 needs `gradlew`. Maven projects are in scope: `audit_project_dependencies` still returns their rows, and the no-wrapper preview is one POM-graph call, or no call when the batch is larger or no upgrade remains. The Gradle wrapper path stays on Gradle and does not fall back to the POM graph.
 
 ## Fallback (MCP unavailable only)
 
-If MCP tools cannot be called: Glob/Read build files, extract GAVs, fetch public
-`maven-metadata.xml` (Central / Google / Plugin Portal), classify versions, and optionally
-POST OSV `/v1/querybatch` then hydrate via `GET /v1/vulns/{id}`. State clearly that
+Read the declared GAVs from the build files. Respect offline and mirror settings.
+Follow the fallback in `/compare-dependency-versions` and, for requested OSV checks,
+`/dependency-vulnerabilities`. Leave plugin markers unverified. State clearly that
 project-private repos, plugin-marker→implementation resolution, and server-side cache are
 skipped. Do not reconstruct a closure diff on this path, and do not treat
 `mvn dependency:tree` or `./gradlew dependencies` as an OSV result.

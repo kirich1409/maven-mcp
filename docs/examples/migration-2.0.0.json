@@ -1,0 +1,470 @@
+{
+  "upgrades": {
+    "compare_dependency_versions": {
+      "results": [
+        {
+          "groupId": "example",
+          "artifactId": "widget",
+          "currentVersion": "1.0.0",
+          "currentLine": "release",
+          "candidates": [
+            {
+              "version": "1.0.1",
+              "line": "release",
+              "distance": "patch",
+              "stability": "stable",
+              "source": {
+                "repository": "https://repo1.maven.org/maven2",
+                "alsoFoundIn": []
+              },
+              "connectable": true,
+              "connectsThrough": "https://repo1.maven.org/maven2"
+            },
+            {
+              "version": "2.0.0",
+              "line": "release",
+              "distance": "major",
+              "stability": "stable",
+              "source": {
+                "repository": "https://repo1.maven.org/maven2",
+                "alsoFoundIn": []
+              },
+              "connectable": true,
+              "connectsThrough": "https://repo1.maven.org/maven2"
+            }
+          ],
+          "currentStability": "stable",
+          "published": [
+            {
+              "authority": "published",
+              "repository": "https://repo1.maven.org/maven2"
+            }
+          ]
+        }
+      ],
+      "summary": {
+        "total": 1
+      }
+    },
+    "audit_project_dependencies": {
+      "buildSystem": "maven",
+      "dependencies": [
+        {
+          "groupId": "example",
+          "artifactId": "widget",
+          "currentVersion": "1.0.0",
+          "currentLine": "release",
+          "candidates": [
+            {
+              "version": "1.0.1",
+              "line": "release",
+              "distance": "patch",
+              "stability": "stable",
+              "source": {
+                "repository": "https://repo1.maven.org/maven2",
+                "alsoFoundIn": []
+              },
+              "connectable": true,
+              "connectsThrough": "https://repo1.maven.org/maven2"
+            },
+            {
+              "version": "2.0.0",
+              "line": "release",
+              "distance": "major",
+              "stability": "stable",
+              "source": {
+                "repository": "https://repo1.maven.org/maven2",
+                "alsoFoundIn": []
+              },
+              "connectable": true,
+              "connectsThrough": "https://repo1.maven.org/maven2"
+            }
+          ],
+          "source": {
+            "kind": "module-direct",
+            "file": "pom.xml",
+            "module": null
+          },
+          "usages": [
+            {
+              "module": null,
+              "configuration": "implementation"
+            }
+          ],
+          "module": null,
+          "configuration": "implementation",
+          "currentStability": "stable",
+          "published": [
+            {
+              "authority": "published",
+              "repository": "https://repo1.maven.org/maven2"
+            }
+          ]
+        }
+      ],
+      "summary": {
+        "total": 1,
+        "upgradeable": 1,
+        "vulnerable": 0,
+        "incomplete": 0,
+        "incompleteChecks": 0,
+        "advisoriesWithoutDetails": 0,
+        "disabledChecks": [
+          "vulnerabilities",
+          "licenses"
+        ]
+      }
+    }
+  },
+  "current": {
+    "compare_dependency_versions": {
+      "results": [
+        {
+          "groupId": "example",
+          "artifactId": "widget",
+          "currentVersion": "1.0.0",
+          "currentLine": "release",
+          "candidates": [],
+          "currentStability": "stable",
+          "published": [
+            {
+              "authority": "published",
+              "repository": "https://repo1.maven.org/maven2"
+            }
+          ]
+        }
+      ],
+      "summary": {
+        "total": 1
+      }
+    },
+    "audit_project_dependencies": {
+      "buildSystem": "maven",
+      "dependencies": [
+        {
+          "groupId": "example",
+          "artifactId": "widget",
+          "currentVersion": "1.0.0",
+          "currentLine": "release",
+          "candidates": [],
+          "source": {
+            "kind": "module-direct",
+            "file": "pom.xml",
+            "module": null
+          },
+          "usages": [
+            {
+              "module": null,
+              "configuration": "implementation"
+            }
+          ],
+          "module": null,
+          "configuration": "implementation",
+          "currentStability": "stable",
+          "published": [
+            {
+              "authority": "published",
+              "repository": "https://repo1.maven.org/maven2"
+            }
+          ]
+        }
+      ],
+      "summary": {
+        "total": 1,
+        "upgradeable": 0,
+        "vulnerable": 0,
+        "incomplete": 0,
+        "incompleteChecks": 0,
+        "advisoriesWithoutDetails": 0,
+        "disabledChecks": [
+          "vulnerabilities",
+          "licenses"
+        ]
+      }
+    }
+  },
+  "partial": {
+    "compare_dependency_versions": {
+      "results": [
+        {
+          "groupId": "example",
+          "artifactId": "widget",
+          "currentVersion": "1.0.0",
+          "currentLine": "release",
+          "candidates": [
+            {
+              "version": "1.0.1",
+              "line": "release",
+              "distance": "patch",
+              "stability": "stable",
+              "source": {
+                "repository": "https://repo1.maven.org/maven2",
+                "alsoFoundIn": []
+              },
+              "connectable": true,
+              "connectsThrough": "https://repo1.maven.org/maven2"
+            },
+            {
+              "version": "2.0.0",
+              "line": "release",
+              "distance": "major",
+              "stability": "stable",
+              "source": {
+                "repository": "https://repo1.maven.org/maven2",
+                "alsoFoundIn": []
+              },
+              "connectable": true,
+              "connectsThrough": "https://repo1.maven.org/maven2"
+            }
+          ],
+          "currentStability": "stable",
+          "published": [
+            {
+              "authority": "published",
+              "repository": "https://repo1.maven.org/maven2"
+            }
+          ],
+          "repositoryErrors": [
+            {
+              "url": "https://packages.example.org/maven",
+              "message": "auth required for internal (HTTP 401)",
+              "status": 401
+            }
+          ],
+          "warnings": [
+            "declared repo https://packages.example.org/maven returned 401"
+          ]
+        }
+      ],
+      "summary": {
+        "total": 1
+      }
+    },
+    "audit_project_dependencies": {
+      "buildSystem": "maven",
+      "dependencies": [
+        {
+          "groupId": "example",
+          "artifactId": "widget",
+          "currentVersion": "1.0.0",
+          "currentLine": "release",
+          "candidates": [
+            {
+              "version": "1.0.1",
+              "line": "release",
+              "distance": "patch",
+              "stability": "stable",
+              "source": {
+                "repository": "https://repo1.maven.org/maven2",
+                "alsoFoundIn": []
+              },
+              "connectable": true,
+              "connectsThrough": "https://repo1.maven.org/maven2"
+            },
+            {
+              "version": "2.0.0",
+              "line": "release",
+              "distance": "major",
+              "stability": "stable",
+              "source": {
+                "repository": "https://repo1.maven.org/maven2",
+                "alsoFoundIn": []
+              },
+              "connectable": true,
+              "connectsThrough": "https://repo1.maven.org/maven2"
+            }
+          ],
+          "source": {
+            "kind": "module-direct",
+            "file": "pom.xml",
+            "module": null
+          },
+          "usages": [
+            {
+              "module": null,
+              "configuration": "implementation"
+            }
+          ],
+          "module": null,
+          "configuration": "implementation",
+          "currentStability": "stable",
+          "published": [
+            {
+              "authority": "published",
+              "repository": "https://repo1.maven.org/maven2"
+            }
+          ],
+          "repositoryErrors": [
+            {
+              "url": "https://packages.example.org/maven",
+              "message": "auth required for internal (HTTP 401)",
+              "status": 401
+            }
+          ],
+          "warnings": [
+            "declared repo https://packages.example.org/maven returned 401"
+          ],
+          "incompleteChecks": [
+            "versions"
+          ]
+        }
+      ],
+      "summary": {
+        "total": 1,
+        "upgradeable": 1,
+        "vulnerable": 0,
+        "incomplete": 1,
+        "incompleteChecks": 1,
+        "advisoriesWithoutDetails": 0,
+        "disabledChecks": [
+          "vulnerabilities",
+          "licenses"
+        ]
+      }
+    }
+  },
+  "partial-current": {
+    "compare_dependency_versions": {
+      "results": [
+        {
+          "groupId": "example",
+          "artifactId": "widget",
+          "currentVersion": "1.0.0",
+          "currentLine": "release",
+          "candidates": [],
+          "currentStability": "stable",
+          "published": [
+            {
+              "authority": "published",
+              "repository": "https://repo1.maven.org/maven2"
+            }
+          ],
+          "repositoryErrors": [
+            {
+              "url": "https://packages.example.org/maven",
+              "message": "auth required for internal (HTTP 401)",
+              "status": 401
+            }
+          ],
+          "warnings": [
+            "declared repo https://packages.example.org/maven returned 401"
+          ]
+        }
+      ],
+      "summary": {
+        "total": 1
+      }
+    },
+    "audit_project_dependencies": {
+      "buildSystem": "maven",
+      "dependencies": [
+        {
+          "groupId": "example",
+          "artifactId": "widget",
+          "currentVersion": "1.0.0",
+          "currentLine": "release",
+          "candidates": [],
+          "source": {
+            "kind": "module-direct",
+            "file": "pom.xml",
+            "module": null
+          },
+          "usages": [
+            {
+              "module": null,
+              "configuration": "implementation"
+            }
+          ],
+          "module": null,
+          "configuration": "implementation",
+          "currentStability": "stable",
+          "published": [
+            {
+              "authority": "published",
+              "repository": "https://repo1.maven.org/maven2"
+            }
+          ],
+          "repositoryErrors": [
+            {
+              "url": "https://packages.example.org/maven",
+              "message": "auth required for internal (HTTP 401)",
+              "status": 401
+            }
+          ],
+          "warnings": [
+            "declared repo https://packages.example.org/maven returned 401"
+          ],
+          "incompleteChecks": [
+            "versions"
+          ]
+        }
+      ],
+      "summary": {
+        "total": 1,
+        "upgradeable": 0,
+        "vulnerable": 0,
+        "incomplete": 1,
+        "incompleteChecks": 1,
+        "advisoriesWithoutDetails": 0,
+        "disabledChecks": [
+          "vulnerabilities",
+          "licenses"
+        ]
+      }
+    }
+  },
+  "transport-error": {
+    "compare_dependency_versions": {
+      "results": [
+        {
+          "groupId": "example",
+          "artifactId": "widget",
+          "currentVersion": "1.0.0",
+          "error": "Could not fetch metadata for example:widget: URLError from central"
+        }
+      ],
+      "summary": {
+        "total": 1
+      }
+    },
+    "audit_project_dependencies": {
+      "buildSystem": "maven",
+      "dependencies": [
+        {
+          "groupId": "example",
+          "artifactId": "widget",
+          "currentVersion": "1.0.0",
+          "source": {
+            "kind": "module-direct",
+            "file": "pom.xml",
+            "module": null
+          },
+          "usages": [
+            {
+              "module": null,
+              "configuration": "implementation"
+            }
+          ],
+          "module": null,
+          "configuration": "implementation",
+          "error": "Could not fetch metadata for example:widget: URLError from central",
+          "incompleteChecks": [
+            "versions"
+          ]
+        }
+      ],
+      "summary": {
+        "total": 1,
+        "upgradeable": 0,
+        "vulnerable": 0,
+        "incomplete": 1,
+        "incompleteChecks": 1,
+        "advisoriesWithoutDetails": 0,
+        "disabledChecks": [
+          "vulnerabilities",
+          "licenses"
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,317 @@
+{
+  "upgrades": {
+    "compare_dependency_versions": {
+      "results": [
+        {
+          "groupId": "example",
+          "artifactId": "widget",
+          "currentVersion": "1.0.0",
+          "latestVersion": "2.0.0",
+          "latestStability": "stable",
+          "upgradeType": "major",
+          "upgradeAvailable": true,
+          "resolvedFrom": {
+            "url": "https://repo1.maven.org/maven2",
+            "scope": "dependency",
+            "viaPublicFallback": false
+          }
+        }
+      ],
+      "summary": {
+        "total": 1,
+        "upgradeable": 1,
+        "major": 1,
+        "minor": 0,
+        "patch": 0
+      }
+    },
+    "audit_project_dependencies": {
+      "buildSystem": "maven",
+      "dependencies": [
+        {
+          "groupId": "example",
+          "artifactId": "widget",
+          "currentVersion": "1.0.0",
+          "latestVersion": "2.0.0",
+          "upgradeType": "major",
+          "source": {
+            "kind": "module-direct",
+            "file": "pom.xml",
+            "module": null
+          },
+          "usages": [
+            {
+              "module": null,
+              "configuration": "implementation"
+            }
+          ],
+          "module": null,
+          "configuration": "implementation",
+          "resolvedFrom": {
+            "url": "https://repo1.maven.org/maven2",
+            "scope": "dependency",
+            "viaPublicFallback": false
+          }
+        }
+      ],
+      "summary": {
+        "total": 1,
+        "upgradeable": 1,
+        "vulnerable": 0,
+        "major": 1,
+        "minor": 0,
+        "patch": 0
+      }
+    }
+  },
+  "current": {
+    "compare_dependency_versions": {
+      "results": [
+        {
+          "groupId": "example",
+          "artifactId": "widget",
+          "currentVersion": "1.0.0",
+          "latestVersion": "1.0.0",
+          "latestStability": "stable",
+          "upgradeType": "none",
+          "upgradeAvailable": false,
+          "resolvedFrom": {
+            "url": "https://repo1.maven.org/maven2",
+            "scope": "dependency",
+            "viaPublicFallback": false
+          }
+        }
+      ],
+      "summary": {
+        "total": 1,
+        "upgradeable": 0,
+        "major": 0,
+        "minor": 0,
+        "patch": 0
+      }
+    },
+    "audit_project_dependencies": {
+      "buildSystem": "maven",
+      "dependencies": [
+        {
+          "groupId": "example",
+          "artifactId": "widget",
+          "currentVersion": "1.0.0",
+          "latestVersion": "1.0.0",
+          "upgradeType": "none",
+          "source": {
+            "kind": "module-direct",
+            "file": "pom.xml",
+            "module": null
+          },
+          "usages": [
+            {
+              "module": null,
+              "configuration": "implementation"
+            }
+          ],
+          "module": null,
+          "configuration": "implementation",
+          "resolvedFrom": {
+            "url": "https://repo1.maven.org/maven2",
+            "scope": "dependency",
+            "viaPublicFallback": false
+          }
+        }
+      ],
+      "summary": {
+        "total": 1,
+        "upgradeable": 0,
+        "vulnerable": 0,
+        "major": 0,
+        "minor": 0,
+        "patch": 0
+      }
+    }
+  },
+  "partial": {
+    "compare_dependency_versions": {
+      "results": [
+        {
+          "groupId": "example",
+          "artifactId": "widget",
+          "currentVersion": "1.0.0",
+          "latestVersion": "2.0.0",
+          "latestStability": "stable",
+          "upgradeType": "major",
+          "upgradeAvailable": true,
+          "resolvedFrom": {
+            "url": "https://repo1.maven.org/maven2",
+            "scope": "dependency",
+            "viaPublicFallback": false
+          }
+        }
+      ],
+      "summary": {
+        "total": 1,
+        "upgradeable": 1,
+        "major": 1,
+        "minor": 0,
+        "patch": 0
+      }
+    },
+    "audit_project_dependencies": {
+      "buildSystem": "maven",
+      "dependencies": [
+        {
+          "groupId": "example",
+          "artifactId": "widget",
+          "currentVersion": "1.0.0",
+          "latestVersion": "2.0.0",
+          "upgradeType": "major",
+          "source": {
+            "kind": "module-direct",
+            "file": "pom.xml",
+            "module": null
+          },
+          "usages": [
+            {
+              "module": null,
+              "configuration": "implementation"
+            }
+          ],
+          "module": null,
+          "configuration": "implementation",
+          "resolvedFrom": {
+            "url": "https://repo1.maven.org/maven2",
+            "scope": "dependency",
+            "viaPublicFallback": false
+          }
+        }
+      ],
+      "summary": {
+        "total": 1,
+        "upgradeable": 1,
+        "vulnerable": 0,
+        "major": 1,
+        "minor": 0,
+        "patch": 0
+      }
+    }
+  },
+  "partial-current": {
+    "compare_dependency_versions": {
+      "results": [
+        {
+          "groupId": "example",
+          "artifactId": "widget",
+          "currentVersion": "1.0.0",
+          "latestVersion": "1.0.0",
+          "latestStability": "stable",
+          "upgradeType": "none",
+          "upgradeAvailable": false,
+          "resolvedFrom": {
+            "url": "https://repo1.maven.org/maven2",
+            "scope": "dependency",
+            "viaPublicFallback": false
+          }
+        }
+      ],
+      "summary": {
+        "total": 1,
+        "upgradeable": 0,
+        "major": 0,
+        "minor": 0,
+        "patch": 0
+      }
+    },
+    "audit_project_dependencies": {
+      "buildSystem": "maven",
+      "dependencies": [
+        {
+          "groupId": "example",
+          "artifactId": "widget",
+          "currentVersion": "1.0.0",
+          "latestVersion": "1.0.0",
+          "upgradeType": "none",
+          "source": {
+            "kind": "module-direct",
+            "file": "pom.xml",
+            "module": null
+          },
+          "usages": [
+            {
+              "module": null,
+              "configuration": "implementation"
+            }
+          ],
+          "module": null,
+          "configuration": "implementation",
+          "resolvedFrom": {
+            "url": "https://repo1.maven.org/maven2",
+            "scope": "dependency",
+            "viaPublicFallback": false
+          }
+        }
+      ],
+      "summary": {
+        "total": 1,
+        "upgradeable": 0,
+        "vulnerable": 0,
+        "major": 0,
+        "minor": 0,
+        "patch": 0
+      }
+    }
+  },
+  "transport-error": {
+    "compare_dependency_versions": {
+      "results": [
+        {
+          "groupId": "example",
+          "artifactId": "widget",
+          "currentVersion": "1.0.0",
+          "latestVersion": "",
+          "latestStability": "",
+          "upgradeType": "none",
+          "upgradeAvailable": false,
+          "error": "Could not fetch metadata for example:widget: URLError from central"
+        }
+      ],
+      "summary": {
+        "total": 1,
+        "upgradeable": 0,
+        "major": 0,
+        "minor": 0,
+        "patch": 0
+      }
+    },
+    "audit_project_dependencies": {
+      "buildSystem": "maven",
+      "dependencies": [
+        {
+          "groupId": "example",
+          "artifactId": "widget",
+          "currentVersion": "1.0.0",
+          "source": {
+            "kind": "module-direct",
+            "file": "pom.xml",
+            "module": null
+          },
+          "usages": [
+            {
+              "module": null,
+              "configuration": "implementation"
+            }
+          ],
+          "module": null,
+          "configuration": "implementation",
+          "error": "Could not fetch metadata for example:widget: URLError from central"
+        }
+      ],
+      "summary": {
+        "total": 1,
+        "upgradeable": 0,
+        "vulnerable": 0,
+        "major": 0,
+        "minor": 0,
+        "patch": 0
+      }
+    }
+  }
+}

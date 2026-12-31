@@ -8,19 +8,21 @@ The plugin bundles a single-file Python 3 MCP server (`plugin/server/server.py`)
 
 Version lookups query the build's declared repositories and one trusted public repository. Private coordinates can reach that public host. Set `MAVEN_MCP_OFFLINE=1` to prevent direct public queries. See [Configuration](docs/configuration.md#which-repositories-are-queried) for routing, credentials and mirrors.
 
-**Gradle scanning** runs the project's wrapper once and reads production runtime classpaths (`*RuntimeClasspath`), then merges declared provenance from build files and version catalogs. **Maven scanning** reads `pom.xml` locally.
+**Gradle scanning** runs the project's wrapper once and reads production runtime classpaths (`*RuntimeClasspath`). It links selected versions to requests in build files and version catalogs. Check the source of each usage before editing a shared pin.
+
+**Maven scanning** reads project dependencies from the reactor. It resolves version management per module through declared parents and imported BOMs. Published POMs can be read from local caches or configured repositories. Check [scan coverage](docs/tool-contract.md#scan_project_dependencies) and `mavenIssues` when a module or version could not be resolved.
 
 ### Tools
 
-Upgrading from 1.1.0? See the [2.0 migration guide](docs/migration-2.0.md) for changed arguments and response fields.
+Upgrading from 1.1.0? Review [repository access and client changes](docs/migration-2.0.md) before upgrading. Compare [1.1 responses](docs/examples/migration-1.1.0.json) and [2.0 responses](docs/examples/migration-2.0.0.json) for the same project.
 
 | Tool | Description |
 |------|-------------|
 | `get_latest_version` | Find the newest version on a requested line, with optional prereleases |
 | `check_version_exists` | Verify if a specific version exists and classify its stability |
-| `check_multiple_dependencies` | Bulk lookup of latest versions for multiple dependencies |
+| `check_multiple_dependencies` | Look up the newest bare stable release for several artifacts |
 | `compare_dependency_versions` | List newer candidates by line, stability and distance |
-| `get_dependency_changes` | Show changes between versions (AndroidX docs, then AGP docs, then GitHub releases; `CHANGELOG.md` on the default branch when no release body is usable) |
+| `get_dependency_changes` | Collect versioned release notes from AndroidX, AGP or GitHub, fill gaps from `CHANGELOG.md` and report coverage |
 | `scan_project_dependencies` | Scan Gradle/Maven build files and Gradle version catalogs (`gradle/libs.versions.toml`) for dependencies |
 | `expand_bom` | Expand a Maven BOM into managed dependency versions |
 | `get_transitive_graph` | Resolved transitive dependency graph for a GAV from the artifact POM |
@@ -32,7 +34,7 @@ Upgrading from 1.1.0? See the [2.0 migration guide](docs/migration-2.0.md) for c
 | `get_dependency_license` | SPDX / category license intelligence for direct dependencies |
 | `check_license_compliance` | Aggregate transitive licenses from artifact POMs; flag copyleft/risky vs project policy |
 | `search_artifacts` | Discover coordinates in index order on Central, Nexus or Artifactory. Use [repository metadata](docs/tool-contract.md#search_artifacts) to check versions. |
-| `audit_project_dependencies` | Full audit: scan + version compare + vulnerability check |
+| `audit_project_dependencies` | Scan the project, compare pins and report requested vulnerability and license checks, including incomplete results |
 | `catalog_entry` | Generate/validate Gradle version-catalog entries (`libs.versions.toml`) with rule-correct aliases and minimal diffs |
 | `verify_coordinates` | Tri-state existence check + did-you-mean for hallucinated coordinates |
 | `get_eol_status` | End-of-life / support status for JDK (vendor-specific), Kotlin, Gradle, and Spring Boot via endoflife.date |
@@ -68,7 +70,7 @@ capability through the MCP tool above:
 |-------|-------------|
 | `/check-version-exists` | Confirm whether one specific, already-known version exists |
 | `/check-multiple-versions` | Batch latest-version lookup for several artifacts being evaluated |
-| `/compare-dependency-versions` | Compare specific current versions against latest and classify the upgrade type |
+| `/compare-dependency-versions` | Show newer candidates for each pin, including the version line and distance |
 | `/scan-project-dependencies` | Raw inventory of a project's declared dependencies (no freshness/CVE check) |
 | `/expand-bom` | Expand a Maven BOM/platform into its managed dependency versions |
 | `/transitive-graph` | Resolved transitive dependency graph for a single GAV |

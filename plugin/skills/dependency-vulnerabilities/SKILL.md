@@ -65,6 +65,9 @@ Report a marker's `relocatedTo` separately from findings on its implementation. 
 
 ## Fallback (MCP unavailable only)
 
+Respect offline settings and configured service endpoints. If public access is
+disabled and no approved provider is available, mark the check incomplete and stop.
+
 POST the coordinates to `https://api.osv.dev/v1/querybatch`, then **hydrate** each unique
 returned id with `GET https://api.osv.dev/v1/vulns/{id}` before reporting
 severity/summary/fixedVersion — the bare querybatch response (`{id, modified}` only) is not
