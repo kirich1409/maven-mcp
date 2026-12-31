@@ -1,0 +1,47 @@
+# Migrating MCP clients from 1.1.0 to 2.0.0
+
+Refresh cached tool schemas and update client parsers and skills together. There is no compatibility switch. The MCP protocol version does not select the old tool contract.
+
+## Latest version
+
+Remove `stabilityFilter`. The default selects the newest stable release. To include known prereleases in the ordering, pass `"includePrereleases": true`. This can select a newer preview even if an older stable exists. To prefer stable and allow a prerelease only as a fallback, retry with that flag only after a successful lookup without a stable match.
+
+For example, replace this 1.1 request
+
+```json
+{"groupId":"com.google.guava","artifactId":"guava","stabilityFilter":"ALL"}
+```
+
+with an explicit variant request in 2.0 when the application targets the JRE.
+
+```json
+{"groupId":"com.google.guava","artifactId":"guava","line":"jre"}
+```
+
+With only two hypothetical variants the response would include
+
+```json
+{"groupId":"com.google.guava","artifactId":"guava","line":"jre","latestVersion":"33.0-jre","availableLines":[{"line":"android","version":"33.0-android"},{"line":"jre","version":"33.0-jre"}],"allVersionsCount":2}
+```
+
+Use the names in `availableLines`. A successful default lookup on this catalog omits `latestVersion`. Unknown qualifiers omit `stability`. Bulk lookup still uses stable releases only.
+
+## Comparison and audit
+
+Read `compare_dependency_versions.results[]` and `audit_project_dependencies.dependencies[]` as sets of candidates. Below are projections of the same dependency row in both tools.
+
+**1.1.0**
+
+```json
+{"currentVersion":"1.0.0","latestVersion":"2.0.0","upgradeType":"major"}
+```
+
+**2.0.0**
+
+```json
+{"currentVersion":"1.0.0","currentLine":"release","currentStability":"stable","candidates":[{"version":"1.0.1","line":"release","distance":"patch","stability":"stable"},{"version":"2.0.0","line":"release","distance":"major","stability":"stable"}]}
+```
+
+No candidate is recommended by the server. Apply [the naming rule](product-behavior.md#naming-rule) before proposing a pin. Read the target coordinate separately when `relocatedTo` is present.
+
+A successful lookup with nothing newer returns `{"candidates":[]}`. A failed lookup returns an error such as `{"error":"HTTP 503"}` and omits the array. Preserve partial results and warnings. Count rows with candidates for an upgradeable count. The audit summary keeps `total`, `upgradeable` and `vulnerable` and drops major, minor and patch totals. Never infer a unique upgrade type from the last candidate.

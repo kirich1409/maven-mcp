@@ -25,21 +25,26 @@ The user provides `groupId:artifactId`, for example:
 
 2. **Call `get_latest_version`** with:
    - `groupId`, `artifactId`
-   - optional `stabilityFilter`: `PREFER_STABLE` (default), `STABLE_ONLY`, or `ALL`
    - optional `projectPath` when the user is inside a project (uses declared repos)
 
+   - optional `line` when the user requests a variant such as `jre` or `android`
+   - `includePrereleases: true` only if the user explicitly allows prereleases
+
+   By default report the newest bare stable. If `latestVersion` is absent, show `availableLines` and ask before switching lines. If empty, report no eligible match. Never label an unclassified variant stable. A request for prereleases includes stable releases too.
+
 3. Present the tool result:
-   - `latestVersion` and `stability`
+   - `latestVersion` and `stability` when present
    - `allVersionsCount` when useful
-   - `resolvedFrom` (which repo answered; note `viaPublicFallback` if true)
-   - `relocatedTo` when present — surface the new coordinates clearly
+   - `resolvedFrom` (which repo listed the selected version; note `viaPublicFallback` if true)
+   - `repositoryErrors` and `warnings` when present
+   - `relocatedTo` when present — call `get_latest_version` again for that coordinate with the same options. Do not propose adding the old coordinate.
 
    Example:
 
    ```
    ## io.ktor:ktor-client-core
 
-   Latest: 3.1.3 (STABLE)
+   Latest: 3.1.3 (stable)
    Resolved from: https://repo1.maven.org/maven2 (dependency)
    ```
 
@@ -54,5 +59,5 @@ The user provides `groupId:artifactId`, for example:
 If `get_latest_version` cannot be called, fetch `maven-metadata.xml` from public repos
 (Maven Central → Google Maven for Android/Google groups → Gradle Plugin Portal for
 `.gradle.plugin` markers), parse `<version>` / `<latest>` / `<release>`, and pick the
-highest stable version. Note that this path **skips project-declared private repos** and
+highest stable version for a default lookup. For explicit variants or prereleases report the unavailable lookup instead of silently switching policy. Note that this path **skips project-declared private repos** and
 relocation detection — say so when reporting.

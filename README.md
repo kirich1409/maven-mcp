@@ -12,12 +12,14 @@ Version lookups use the repositories the build file declares. Maven Central, Goo
 
 ### Tools
 
+Upgrading from 1.1.0? See the [2.0 migration guide](docs/migration-2.0.md) for changed arguments and response fields.
+
 | Tool | Description |
 |------|-------------|
-| `get_latest_version` | Find latest version of an artifact with stability-aware selection |
+| `get_latest_version` | Find the newest version on a requested line, with optional prereleases |
 | `check_version_exists` | Verify if a specific version exists and classify its stability |
 | `check_multiple_dependencies` | Bulk lookup of latest versions for multiple dependencies |
-| `compare_dependency_versions` | Compare current versions against latest (major/minor/patch) |
+| `compare_dependency_versions` | List newer candidates by line, stability and distance |
 | `get_dependency_changes` | Show changes between versions (AndroidX docs, then AGP docs, then GitHub releases; `CHANGELOG.md` on the default branch when no release body is usable) |
 | `scan_project_dependencies` | Scan Gradle/Maven build files and Gradle version catalogs (`gradle/libs.versions.toml`) for dependencies |
 | `expand_bom` | Expand a Maven BOM into managed dependency versions |
