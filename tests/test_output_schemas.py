@@ -31,7 +31,7 @@ import os
 import unittest
 import unittest.mock
 
-from _helpers import server, mock_urlopen, http_error, temp_project
+from _helpers import server, mock_urlopen, http_error, temp_project, temp_cache_dir, empty_ctx
 
 # Empty: every tool declares an outputSchema. The accounted-for test still
 # fails if a new tool is added without one (or with one that the set misses).
@@ -626,6 +626,11 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
     """Schema properties are a subset of the dict the shipped handler returns,
     and tools/call copies that dict into structuredContent."""
 
+    def setUp(self):
+        cache = temp_cache_dir()
+        cache.__enter__()
+        self.addCleanup(cache.__exit__, None, None, None)
+
     def _dispatch(self, name, arguments, *, other_responses=()):
         response = server._dispatch_message({
             "jsonrpc": "2.0",
@@ -665,7 +670,6 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
         # repositoryErrors and warnings. 401 is not retried.
         responses = [
             http_error(nexus, 401, "Unauthorized"),
-            (200, _metadata_xml(["1.0.0", "2.0.0"])),
             http_error(nexus, 401, "Unauthorized"),
             (200, pom.encode()),
             (200, b"[]"),
@@ -683,6 +687,10 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
         ), unittest.mock.patch(
             "urllib.request.urlopen", side_effect=mock_urlopen(responses)
         ):
+            server._file_cache.set(
+                server._metadata_url(server.MAVEN_CENTRAL_URL, "io.ktor", "ktor-core"),
+                200, _metadata_xml(["1.0.0", "2.0.0"]),
+            )
             out = self._dispatch("get_dependency_changes", {
                 "groupId": "io.ktor",
                 "artifactId": "ktor-core",
@@ -696,6 +704,8 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
     def test_scan_project_dependencies(self):
         pom = (
             "<project><profiles><profile><id>ci</id></profile></profiles>"
+            "<parent><groupId>com.example</groupId><artifactId>base</artifactId>"
+            "<version>1</version><relativePath/></parent>"
             "<groupId>com.example</groupId><artifactId>app</artifactId><version>1</version>"
             "<dependencyManagement><dependencies><dependency>"
             "<groupId>com.example</groupId><artifactId>lib</artifactId>"
@@ -703,7 +713,14 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
             "<dependencies><dependency><groupId>com.example</groupId><artifactId>lib</artifactId>"
             "</dependency></dependencies></project>"
         )
-        with temp_project({"pom.xml": pom}) as root:
+        server._file_cache.set(
+            server._pom_url(server.MAVEN_CENTRAL_URL, "com.example", "base", "1"),
+            200, b"<project><groupId>com.example</groupId><artifactId>base</artifactId>"
+                 b"<version>1</version></project>",
+        )
+        with temp_project({"pom.xml": pom}) as root, unittest.mock.patch.object(
+            server, "build_resolution_context", return_value=empty_ctx()
+        ), unittest.mock.patch.object(server, "locate_pom", side_effect=server.fetch_pom):
             out = self._dispatch("scan_project_dependencies", {"projectPath": root})
         self.assertEqual(out["buildSystem"], "maven")
         self.assertEqual(out["dependencies"][0]["artifactId"], "lib")
@@ -725,7 +742,9 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
                 blocked = server.handle_search_artifacts(args)
             with unittest.mock.patch.dict(os.environ, {"MAVEN_MCP_OFFLINE": "1"}):
                 offline = server.handle_search_artifacts({**args, "repositoryType": "central"})
-            out = self._dispatch("search_artifacts", args, other_responses=[blocked, offline])
+            live = server.handle_search_artifacts(args)
+            self.assertNotIn("observedAt", live)
+            out = self._dispatch("search_artifacts", args, other_responses=[blocked, offline, live])
         self.assertEqual(out["searchBackend"], "central")
         self.assertEqual(out["results"][0]["artifactId"], "okhttp")
 
@@ -771,8 +790,6 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
         with temp_project({}) as root, unittest.mock.patch.object(
             server, "fetch_metadata", return_value=metadata
         ), unittest.mock.patch.object(
-            server, "fetch_pom", return_value=pom
-        ), unittest.mock.patch.object(
             server, "fetch_depsdev_scorecard",
             return_value={"ok": True, "scorecard": {
                 "overallScore": 8.1, "date": "2024-01-01", "checks": [], "generatedBy": "OpenSSF",
@@ -788,6 +805,10 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
         ), unittest.mock.patch.object(
             server, "gh_fetch_user", return_value={"public_repos": 3, "created_at": "2011-01-01T00:00:00Z"}
         ):
+            server._file_cache.set(
+                server._pom_url(server.MAVEN_CENTRAL_URL, "com.squareup.okhttp3", "okhttp", "4.12.0"),
+                200, pom.encode(),
+            )
             out = self._dispatch("get_dependency_health", {
                 "dependencies": [{"groupId": "com.squareup.okhttp3", "artifactId": "okhttp", "version": "4.12.0"}],
                 "projectPath": root,
@@ -828,7 +849,6 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
         ).encode()
         responses = [
             http_error("https://nexus.example.com/m2", 401, "Unauthorized"),
-            (200, _metadata_xml(["1.2.3", "1.3.0"])),
             http_error("https://nexus.example.com/m2", 401, "Unauthorized"),
             (200, relocation),
         ]
@@ -842,6 +862,10 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
         ), unittest.mock.patch.object(
             server, "query_osv_batch", return_value=osv
         ):
+            server._file_cache.set(
+                server._metadata_url(server.MAVEN_CENTRAL_URL, "com.example", "lib"),
+                200, _metadata_xml(["1.2.3", "1.3.0"]),
+            )
             out = self._dispatch("audit_project_dependencies", {"projectPath": root, "onlyIssues": True})
         self.assertEqual(out["summary"]["total"], 1)
         self.assertEqual(out["summary"]["incompleteChecks"], 2)

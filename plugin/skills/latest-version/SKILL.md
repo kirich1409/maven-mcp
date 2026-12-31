@@ -11,6 +11,8 @@ description: >-
 Find the latest version of a Maven artifact via the plugin MCP server (project-aware
 repository resolution, cache, relocation detection).
 
+If `observedAt` is present, report the cached observation time. Use the row time when available. Do not describe a cached result as a fresh check.
+
 ## Arguments
 
 The user provides `groupId:artifactId`, for example:

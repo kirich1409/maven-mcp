@@ -14,6 +14,8 @@ disable-model-invocation: true
 Confirm whether one specific, already-known version of a Maven artifact exists in any
 resolvable repository.
 
+If `observedAt` is present, report the cached observation time. Use the row time when available. Do not describe a cached result as a fresh check.
+
 ## Steps
 
 1. Parse `groupId`, `artifactId`, `version` from the user's input (e.g.

@@ -6,11 +6,13 @@ No ``from unittest import ...`` or ``from unittest.mock import ...`` — CodeQL
 py/import-and-import-from blocks mixed-import patterns.
 """
 
+import concurrent.futures
 import hashlib
 import io
 import json
 import os
 import stat
+import threading
 import unittest
 import unittest.mock
 import urllib.error
@@ -740,6 +742,172 @@ class TestHttpGetCached(unittest.TestCase):
                          "api.osv.dev must bypass cache: 2 calls = 2 network hits")
         self.assertEqual(self._cache_files(), [],
                          "no cache file must be written for api.osv.dev")
+
+
+class ObservedAtTest(unittest.TestCase):
+    """The public time comes from the disk record, including negative hits."""
+
+    def setUp(self):
+        cache = temp_cache_dir()
+        cache.__enter__()
+        self.addCleanup(cache.__exit__, None, None, None)
+        self.ctx = empty_ctx()
+        self.dep = {"groupId": "com.example", "artifactId": "artifact", "version": "1.0.0"}
+        self.t0 = 1_704_067_200.125
+        self.stamp = "2024-01-01T00:00:00.125000Z"
+        clock = unittest.mock.patch.object(server, "_now", return_value=self.t0)
+        self.clock = clock.start()
+        self.addCleanup(clock.stop)
+        context = unittest.mock.patch.object(server, "build_resolution_context", return_value=self.ctx)
+        context.start()
+        self.addCleanup(context.stop)
+
+    def test_metadata_and_pom_keep_their_original_time_and_expire_independently(self):
+        with unittest.mock.patch.object(
+            server, "http_get", side_effect=[(200, _META_XML), (200, _POM_XML), (200, _META_XML)]
+        ) as get:
+            first = server.handle_check_version_exists(self.dep)
+            self.assertNotIn("observedAt", first)
+            self.clock.return_value += 20
+            second = server.handle_check_version_exists(self.dep)
+            self.assertEqual(second["existenceStatus"], "exists")
+            self.assertEqual(second["observedAt"], self.stamp)
+            self.clock.return_value = self.t0 + server.TTL_METADATA + 1
+            # The POM is still cached. Its observation contributes to this answer.
+            latest = server.handle_get_latest_version(self.dep)
+            self.assertEqual(latest["observedAt"], self.stamp)
+            self.assertEqual(get.call_count, 3)
+
+    def test_absence_then_live_refresh(self):
+        with unittest.mock.patch.object(
+            server, "http_get", side_effect=[(404, b""), (200, _META_XML), (200, _POM_XML)]
+        ) as get:
+            first = server.handle_check_version_exists(self.dep)
+            self.assertNotIn("observedAt", first)
+            self.clock.return_value += server.TTL_NEGATIVE_404
+            absent = server.handle_check_version_exists(self.dep)
+            self.assertEqual(absent["existenceStatus"], "absent")
+            self.assertEqual(absent["observedAt"], self.stamp)
+            self.assertEqual(server.handle_get_latest_version(self.dep)["status"], "absent")
+            self.clock.return_value += 1
+            fresh = server.handle_check_version_exists(self.dep)
+            self.assertTrue(fresh["exists"])
+            self.assertNotIn("observedAt", fresh)
+            self.assertEqual(get.call_count, 3)
+
+    def test_search_timestamp_survives_multiple_reads_and_disable_is_live(self):
+        with unittest.mock.patch.object(server, "http_get", return_value=(200, _SEARCH_JSON)) as get:
+            args = {"query": "example"}
+            self.assertNotIn("observedAt", server.handle_search_artifacts(args))
+            for _ in range(2):
+                self.clock.return_value += 25
+                self.assertEqual(server.handle_search_artifacts(args)["observedAt"], self.stamp)
+            with unittest.mock.patch.dict(os.environ, {"MAVEN_MCP_CACHE_DISABLE": "1"}):
+                self.assertNotIn("observedAt", server.handle_search_artifacts(args))
+            self.assertEqual(get.call_count, 2)
+
+    def test_parallel_rows_keep_distinct_stamps_and_live_rows_omit_them(self):
+        for artifact, offset in [("older", 0), ("newer", 30)]:
+            self.clock.return_value = self.t0 + offset
+            url = server._metadata_url(server.MAVEN_CENTRAL_URL, "com.example", artifact)
+            server._file_cache.set(url, 200, _META_XML)
+        self.clock.return_value += 20
+        args = {"dependencies": [
+            {"groupId": "com.example", "artifactId": aid} for aid in ("newer", "live", "older")
+        ]}
+        with unittest.mock.patch.object(server, "http_get", return_value=(200, _META_XML)) as get:
+            out = server.handle_check_multiple_dependencies(args)
+            self.assertEqual(out["observedAt"], self.stamp)
+            self.assertEqual([r.get("observedAt") for r in out["results"]],
+                             ["2024-01-01T00:00:30.125000Z", None, self.stamp])
+            self.assertEqual(get.call_count, 1)
+            self.assertIsNone(server._cache_time.get())
+
+    def test_verify_coordinates_always_uses_live_metadata(self):
+        url = server._metadata_url(server.MAVEN_CENTRAL_URL, "com.example", "artifact")
+        server._file_cache.set(url, 404, b"")
+        with unittest.mock.patch.object(server, "http_get", side_effect=[(200, _META_XML)] + [(200, _SEARCH_JSON)] * 4) as get:
+            out = server.handle_verify_coordinates({"dependencies": [self.dep]})
+        self.assertTrue(get.called)
+        self.assertEqual(out["results"][0]["existenceStatus"], "exists")
+        self.assertNotIn("observedAt", json.dumps(out))
+
+    def test_authorized_lookups_bypass_cached_absence(self):
+        url = server._metadata_url(server.MAVEN_CENTRAL_URL, "com.example", "artifact")
+        server._file_cache.set(url, 404, b"")
+        with unittest.mock.patch.object(
+            server, "_repo_request_headers", return_value={"Authorization": "Bearer example"}
+        ), unittest.mock.patch.object(server, "http_get", return_value=(200, _META_XML)) as get:
+            for _ in range(2):
+                out = server.handle_check_multiple_dependencies({"dependencies": [self.dep]})
+                self.assertEqual(out["results"][0]["latestVersion"], "1.0.0")
+                self.assertNotIn("observedAt", json.dumps(out))
+            self.assertEqual(get.call_count, 2)
+
+    def test_negative_proxy_hit_does_not_override_public_version(self):
+        proxy = "https://proxy.example.invalid/repo"
+        self.ctx.scoped_repos["dependency"] = [{"name": "company", "url": proxy}]
+        url = server._metadata_url(proxy, "com.example", "artifact")
+        server._file_cache.set(url, 404, b"")
+        with unittest.mock.patch.object(server, "http_get", return_value=(200, _META_XML)):
+            out = server.handle_check_multiple_dependencies({"dependencies": [self.dep]})
+        row = out["results"][0]
+        self.assertEqual(row["source"]["repository"], server.MAVEN_CENTRAL_URL)
+        self.assertEqual(row["observedAt"], self.stamp)
+        self.assertEqual(row["latestVersion"], "1.0.0")
+
+    def test_simultaneous_requests_and_exception_cleanup(self):
+        barrier = threading.Barrier(2)
+
+        @server._with_observed_at
+        def read(cached):
+            if cached:
+                server._file_cache.get("https://example.test/a", 60)
+            barrier.wait(timeout=5)
+            return {}
+
+        server._file_cache.set("https://example.test/a", 200, b"a")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            warm, live = pool.map(read, [True, False])
+        self.assertEqual(warm, {"observedAt": self.stamp})
+        self.assertEqual(live, {})
+        with self.assertRaises(ValueError):
+            server.handle_get_latest_version({**self.dep, "line": ""})
+        self.assertIsNone(server._cache_time.get())
+
+    def test_abandoned_worker_does_not_contribute_to_returned_rows(self):
+        server._file_cache.set("https://example.test/b", 200, b"b")
+        entered = threading.Event()
+        release = threading.Event()
+        done = threading.Event()
+
+        def run(item):
+            if item == 1:
+                server._file_cache.get("https://example.test/b", 60)
+                entered.set()
+                release.wait(timeout=5)
+                done.set()
+            else:
+                entered.wait(timeout=5)
+            return item
+
+        @server._with_observed_at
+        def batch():
+            def now():
+                if threading.current_thread() is threading.main_thread():
+                    self.assertTrue(entered.wait(timeout=5))
+                return self.t0
+            with unittest.mock.patch.object(server, "_now", side_effect=now):
+                results, partial = server._map_parallel([1, 2], run, deadline=self.t0)
+            return {"results": results, "partial": partial}
+
+        try:
+            result = batch()
+            self.assertTrue(result["partial"])
+            self.assertNotIn("observedAt", result)
+        finally:
+            release.set()
+        self.assertTrue(done.wait(timeout=5))
 
 
 if __name__ == "__main__":

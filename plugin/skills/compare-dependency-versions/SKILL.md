@@ -12,6 +12,8 @@ disable-model-invocation: true
 
 Return the pin and the candidate versions newer than it. The server does not choose one of them.
 
+If `observedAt` is present, report the cached observation time. Use the row time when available. Do not describe a cached result as a fresh check.
+
 ## Steps
 
 1. Parse `groupId`, `artifactId`, `currentVersion` for each dependency from the user's

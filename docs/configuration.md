@@ -26,6 +26,8 @@ Transitive graph tools read the artifact POM from the Gradle user cache (`GRADLE
 
 OSV vulnerability queries, GitHub API calls, and any response that used a private-repo credential are not stored. HTTP 429, 5xx, and transport errors are not stored either.
 
+A result that uses the disk cache includes `observedAt` in UTC, for example `2024-01-01T00:00:00.125000Z`. The time comes from the original stored response. Cache hits do not refresh it. The oldest contributing observation is shown when a result combines several responses. A cached 404 keeps its original time too. Live results omit the field.
+
 `check_version_exists` can lag a publish by up to an hour because it reads the metadata cache. The existence probe and the did-you-mean lookup inside `verify_coordinates` stay live on every call. Two extra typosquat heuristics (a near-identical artifact under another group, and a recently published first version) reuse the 1-hour search cache.
 
 `MAVEN_MCP_CACHE_DISABLE=1` turns the disk cache off. One audit run still deduplicates lookups in memory.

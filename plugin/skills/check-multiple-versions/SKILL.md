@@ -16,6 +16,8 @@ Batch-resolve the latest version for several Maven artifacts at once — for art
 user is evaluating or about to add, not for auditing an existing project's declared
 dependencies and not for comparing against a *current* version.
 
+If `observedAt` is present, report the cached observation time. Use the row time when available. Do not describe a cached result as a fresh check.
+
 ## Steps
 
 1. Parse a list of `groupId:artifactId` pairs from the user's message.
