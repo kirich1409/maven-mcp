@@ -412,6 +412,8 @@ class DependencyChangesAgpAndroidXTest(unittest.TestCase):
         self.assertNotIn("repositoryNotFound", result)
         self.assertIn("agp-8-5-0-release-notes", result["repositoryUrl"])
         by_version = {c["version"]: c for c in result["changes"]}
+        self.assertEqual(result["retrievalStatus"], "complete")
+        self.assertEqual(by_version["8.5.1"]["provider"], "agp")
         self.assertEqual(set(by_version), {"8.5.1", "8.5.2"})
         self.assertIn("Minor improvements", by_version["8.5.1"]["body"])
         self.assertIn("#fixed-issues-agp-8.5.1", by_version["8.5.1"]["releaseUrl"])
@@ -431,6 +433,8 @@ class DependencyChangesAgpAndroidXTest(unittest.TestCase):
                 "androidx.core", "core", "1.15.0", "1.17.0", empty_ctx()
             )
         self.assertNotIn("error", result)
+        self.assertEqual(result["retrievalStatus"], "complete")
+        self.assertEqual(result["changes"][0]["provider"], "androidx")
         self.assertEqual(
             result["repositoryUrl"],
             "https://developer.android.com/jetpack/androidx/releases/core",

@@ -20,14 +20,42 @@ changelog data.
    - `toVersion` (inclusive)
    - optional `projectPath`
 
-   Provider order: AndroidX developer docs (for `androidx.*`), AGP release notes
-   (for `com.android.tools.build`), then GitHub releases. `GITHUB_TOKEN` is used
-   server-side for the GitHub path when present — never pass the token in headers
-   yourself.
+   The server checks applicable AndroidX or AGP documentation, GitHub releases,
+   then `CHANGELOG.md` on the default branch for uncovered versions. GitHub
+   authentication stays on the server.
 
-3. Present the tool result: versions in range, release notes / bodies, links. If notes are
-   sparse, still show the version list plus docs / GitHub / Maven Central URLs from the
-   response. Collapse the middle when many versions are returned.
+3. Report `retrievalStatus` and any `providerErrors` or `repositoryErrors`.
+   Use `changes[]` for the versions in the requested interval. Keep a version
+   with no `body` visible as a gap. For each claim give the version, a short
+   quote from its `body` and the matching `releaseUrl`. Its `provider` names
+   the source. A Maven publication tag supplies no release-note text.
+
+   - `complete` means each listed version through the target has text.
+   - `partial` means some evidence is available but the range has gaps or
+     a lookup failed. Name the affected versions or providers.
+   - `missing` means no matching text was found. Report `repositoryNotFound`
+     or an empty range if applicable.
+   - `unavailable` means a failure prevented the check. Show the reported
+     error, HTTP status or offline condition. Never infer compatibility.
+
+## Evidence for an upgrade
+
+Classify `upgradeEffect` in the skill only when the notes support it. The
+server supplies the text. Keep the requested target fixed throughout.
+
+| Evidence in the notes | Effect and action |
+| --- | --- |
+| A package moved from `com.example.lib` to `com.example.lib2` or the release explicitly requires a migration guide | `migration`. Show the move or guide and stop before writing the upgrade. |
+| A concrete caller change in the same packages, such as replacing `oldName()` with `newName()` | `source-adaptation`. With the user's approval, apply the pin and safe caller edits together. Ask if the edit is ambiguous or unsafe. |
+| Explicit confirmation that updating the version is sufficient and callers need no changes | `bump`. Ask for approval before writing the version. |
+
+For a vague breaking-change warning, contradictory evidence, missing text or
+a failed check, leave the effect undecided and ask before editing. A partial
+result can still document a specific break. Report it and keep the coverage
+gap visible. A clean compile or a compiler error alone cannot classify an
+upgrade. The notes never select another version.
+
+A wider web search happens only after the user agrees.
 
 ## Context: used after check-deps
 
@@ -48,15 +76,14 @@ before reading notes for that line. `use` is the new coordinate.
 
 ## Error handling
 
-- **No docs page / no GitHub repo / no notes** — say so and provide the Maven Central
-  (or Google Maven) artifact URL.
-- **Rate limited** — note the limit; retry via `get_dependency_changes` (server-side token)
-  rather than attaching a token to a client request.
-- **Artifact not found** — suggest checking spelling; do not invent changelog text.
+For a rate limit, report the affected provider and stop. Never send a GitHub
+token from the client. If the artifact is missing, verify the spelling before
+retrying. Do not invent release text or present a provider failure as an
+empty changelog.
 
 ## Fallback (MCP unavailable only)
 
-If the tool cannot be called: fetch the POM for SCM, public `maven-metadata.xml` for the
-version list, then unauthenticated GitHub `/releases` (and optionally raw CHANGELOG.md).
-Do **not** add `Authorization` / `GITHUB_TOKEN` on the client. State that project-private
-repos are skipped. If rate-limited, say so and stop.
+If the tool cannot be called, tell the user which check is unavailable.
+With approval, consult published metadata, the POM's SCM link and the same
+official release sources without client credentials. State that private
+repositories were skipped. If rate-limited, say so and stop.

@@ -62,6 +62,8 @@ Name one version only when `currentLine` is `release` and `candidates` contains 
 
 When `relocatedTo` is present, call `get_latest_version` again for that coordinate. `use` is the new coordinate. Candidates on this row stay the old coordinate's versions. Do not propose adding the old coordinate.
 
+For a proposed write, follow the evidence rules in `/dependency-changes`. Read `retrievalStatus`, `providerErrors` and `changes[]` for the precise pin-to-target range. Cite each breaking change's version and `releaseUrl`. Show a package migration and stop before writing it. Apply a concrete safe same-package caller edit together with the pin only after confirmation. Ask about ambiguous breaks, gaps or provider failures before editing. A wider web search requires the user's approval.
+
 A question about a fix is not this naming rule. Call `compare_dependency_versions`, then one `get_dependency_changes` from the pin to the newest candidate, and read the bodies. Name the version whose text mentions the bug, including an alpha. No mention means the notes do not show the fix.
 
 When `resolvedBy: "gradle"` is present on the scan/audit result, versions are Gradle-resolved

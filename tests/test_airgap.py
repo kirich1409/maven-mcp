@@ -356,6 +356,9 @@ class GithubAndChangelogAirgapTest(unittest.TestCase):
         urlopen.assert_not_called()
         self.assertTrue(out.get("repositoryNotFound"))
         self.assertEqual(out.get("capabilityUnavailable"), "offline")
+        self.assertEqual(out["retrievalStatus"], "unavailable")
+        self.assertEqual(out["changes"], [{"version": "1.1"}])
+        self.assertEqual(out["providerErrors"], [{"provider": "github-releases", "reason": "offline"}])
 
 
 class LicenseComplianceAirgapTest(unittest.TestCase):

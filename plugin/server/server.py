@@ -2707,6 +2707,7 @@ def fetch_pom(
     deadline_monotonic: Optional[float] = None,
     *,
     skip_failed_metadata: bool = False,
+    on_failure: Optional[Callable[[Optional[int]], None]] = None,
 ) -> Optional[str]:
     repos = _repos_for(group_id, artifact_id, ctx)
     for entry in repos:
@@ -2731,7 +2732,11 @@ def fetch_pom(
             if status == 200:
                 return body.decode("utf-8", errors="replace")
         except Exception:
+            if on_failure:
+                on_failure(None)
             continue
+        if status != 404 and on_failure:
+            on_failure(status)
     return None
 
 
@@ -10661,24 +10666,33 @@ def scm_host(url: str) -> str:
     return "other"
 
 
-def _gh_get(path: str) -> Optional[Any]:
+def _gh_get(
+    path: str, *, on_failure: Optional[Callable[[Optional[int]], None]] = None,
+) -> Optional[Any]:
     if _external_capability("github"):
         return None
     if not path.startswith("/"):
         path = "/" + path
     url = f"{_github_api_base()}{path}"
+    status = None
     try:
         status, body = http_get(
             url, _github_headers(), timeout=HTTP_TIMEOUT_EXTERNAL
         )
         if status == 200:
-            return json.loads(body)
+            data = json.loads(body)
+            if data is not None:
+                return data
     except Exception:
-        pass  # Network or parse error — caller treats None as "unavailable"
+        pass  # Never copy a token or exception text into provider diagnostics.
+    if on_failure and status != 404:
+        on_failure(status)
     return None
 
 
-def gh_repo_exists(owner: str, repo: str) -> bool:
+def gh_repo_exists(
+    owner: str, repo: str, *, on_failure: Optional[Callable[[Optional[int]], None]] = None,
+) -> bool:
     if _external_capability("github"):
         return False
     url = f"{_github_api_base()}/repos/{owner}/{repo}"
@@ -10686,9 +10700,13 @@ def gh_repo_exists(owner: str, repo: str) -> bool:
         status, _ = http_get(
             url, _github_headers(), timeout=HTTP_TIMEOUT_EXTERNAL
         )
-        return status == 200
     except Exception:
+        if on_failure:
+            on_failure(None)
         return False
+    if on_failure and status not in (200, 404):
+        on_failure(status)
+    return status == 200
 
 
 def gh_fetch_repo(owner: str, repo: str) -> Optional[Dict]:
@@ -10820,15 +10838,43 @@ def _summarize_releases(releases: List[Dict]) -> Dict:
     return {"last": last, "cadenceDays": round(median_sec / 86400), "count": count}
 
 
-def discover_github_repo(group_id: str, artifact_id: str, version: str, ctx: "ResolutionContext") -> Optional[Dict[str, str]]:
+def _changelog_failure(
+    errors: Optional[List[Dict[str, Any]]], provider: str,
+    status: Optional[int] = None, *, reason: Optional[str] = None,
+) -> None:
+    """Keep provider failures distinct from empty responses and definitive 404s."""
+    if errors is None or status == 404:
+        return
+    if not reason:
+        if status is None:
+            reason = "unreachable"
+        else:
+            reason = "invalidResponse" if status == 200 else "http"
+    error: Dict[str, Any] = {"provider": provider, "reason": reason}
+    if status is not None:
+        error["status"] = status
+    if error not in errors:
+        errors.append(error)
+
+
+def discover_github_repo(
+    group_id: str, artifact_id: str, version: str, ctx: "ResolutionContext",
+    *, errors: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[Dict[str, str]]:
     """Try POM SCM, then guess from groupId. Returns {owner, repo} or None."""
-    pom = fetch_pom(group_id, artifact_id, version, ctx)
+    pom = fetch_pom(
+        group_id, artifact_id, version, ctx,
+        on_failure=lambda code: _changelog_failure(errors, "pom", code),
+    )
     if pom:
         r = extract_github_repo_from_pom(pom)
         if r:
             return r
     guess = guess_github_repo(group_id, artifact_id)
-    if guess and gh_repo_exists(guess["owner"], guess["repo"]):
+    if guess and gh_repo_exists(
+        guess["owner"], guess["repo"],
+        on_failure=lambda code: _changelog_failure(errors, "github-repository", code),
+    ):
         return guess
     return None
 
@@ -10967,234 +11013,318 @@ def _filter_version_range(versions: List[str], from_v: str, to_v: str) -> List[s
 
 
 def _changelog_entries_from_sections(
-    sections: Dict[str, str],
-    version_url_fn: Callable[[str], str],
+    sections: Dict[str, str], provider: str, version_url_fn: Callable[[str], str],
 ) -> Dict[str, Dict]:
-    entries: Dict[str, Dict] = {}
-    for version, body in sections.items():
-        entries[version] = {"body": body, "releaseUrl": version_url_fn(version)}
-    return entries
+    return {
+        version: {
+            "provider": provider,
+            "body": body,
+            "releaseUrl": _strip_userinfo(version_url_fn(version)),
+        }
+        for version, body in sections.items() if body.strip()
+    }
 
 
-def _fetch_agp_changelog(to_version: str) -> Optional[Dict]:
-    """Fetch/parse AGP developer.android.com release notes. None on failure."""
-    if _external_capability("android_docs"):
+def _fetch_documented_changes(
+    provider: str, url: str, parser: Callable[[str], Dict[str, str]],
+    version_url_fn: Callable[[str], str], errors: Optional[List[Dict[str, Any]]],
+) -> Optional[Dict]:
+    capability = _external_capability("android_docs")
+    if capability:
+        _changelog_failure(errors, provider, reason=capability)
         return None
-    url = get_agp_releases_url(to_version)
     try:
-        status, body = http_get_cached(
-            url, TTL_CHANGELOG_HTML, timeout=HTTP_TIMEOUT_EXTERNAL
-        )
+        status, body = http_get_cached(url, TTL_CHANGELOG_HTML, timeout=HTTP_TIMEOUT_EXTERNAL)
     except Exception:
+        _changelog_failure(errors, provider)
         return None
     if status != 200:
+        _changelog_failure(errors, provider, status)
         return None
     try:
-        sections = parse_agp_release_notes(body.decode("utf-8", errors="replace"))
+        sections = parser(body.decode("utf-8", errors="replace"))
     except Exception:
+        _changelog_failure(errors, provider, status)
         return None
     if not sections:
         return None
     return {
-        "repositoryUrl": url,
-        "entries": _changelog_entries_from_sections(sections, get_agp_version_url),
+        "repositoryUrl": _strip_userinfo(url),
+        "entries": _changelog_entries_from_sections(sections, provider, version_url_fn),
     }
 
 
-def _fetch_androidx_changelog(group_id: str) -> Optional[Dict]:
-    """Fetch/parse AndroidX developer.android.com release notes. None on failure."""
-    if _external_capability("android_docs"):
-        return None
-    url = get_androidx_releases_url(group_id)
-    try:
-        status, body = http_get_cached(
-            url, TTL_CHANGELOG_HTML, timeout=HTTP_TIMEOUT_EXTERNAL
-        )
-    except Exception:
-        return None
-    if status != 200:
-        return None
-    try:
-        sections = parse_androidx_release_notes(body.decode("utf-8", errors="replace"))
-    except Exception:
-        return None
-    if not sections:
-        return None
-    return {
-        "repositoryUrl": url,
-        "entries": _changelog_entries_from_sections(
-            sections, lambda v: get_androidx_version_url(group_id, v)
-        ),
-    }
+def _fetch_agp_changelog(
+    to_version: str, *, errors: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[Dict]:
+    return _fetch_documented_changes(
+        "agp", get_agp_releases_url(to_version), parse_agp_release_notes,
+        get_agp_version_url, errors,
+    )
 
 
-_CHANGELOG_HEADING_RE = re.compile(
-    r"^#{1,3}[ \t]+\[?v?(\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.]+)?)\]?",
-    re.MULTILINE,
+def _fetch_androidx_changelog(
+    group_id: str, *, errors: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[Dict]:
+    return _fetch_documented_changes(
+        "androidx", get_androidx_releases_url(group_id), parse_androidx_release_notes,
+        lambda version: get_androidx_version_url(group_id, version), errors,
+    )
+
+
+_CHANGELOG_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*)$")
+_CHANGELOG_VERSION_RE = re.compile(
+    r"^\[?[vV]?(\d+\.\d[0-9A-Za-z._+-]*)\]?(?=$|[\s(:])"
 )
+_CHANGELOG_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 
 
 def _parse_changelog_markdown(text: str) -> Dict[str, str]:
-    """Map a version heading in CHANGELOG.md to the section under it.
+    """Collect exact version sections, preserving their nested subsections.
 
-    Headings that are not versions (``## Unreleased``) are ignored. An empty
-    section is omitted so a later lookup does not invent notes."""
-    matches = list(_CHANGELOG_HEADING_RE.finditer(text))
+    An unrelated heading at the same or higher level ends the section too.
+    A heading inside a fenced example never supplies version evidence.
+    """
     sections: Dict[str, str] = {}
-    for i, match in enumerate(matches):
-        line_end = text.find("\n", match.end())
-        start = len(text) if line_end < 0 else line_end + 1
-        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
-        if start > end:
-            start = match.end()
-        body = text[start:end].strip()
-        if body:
-            sections[match.group(1)] = body
+    fence = ""
+    version = ""
+    depth = 0
+    lines: List[str] = []
+
+    def store_section() -> None:
+        body = "".join(lines).strip()
+        if version and body:
+            sections[version] = body
+        lines.clear()
+
+    for line in text.splitlines(keepends=True):
+        delimiter = _CHANGELOG_FENCE_RE.match(line)
+        if delimiter:
+            if not fence:
+                fence = delimiter[1]
+            elif delimiter[1].startswith(fence) and not line[delimiter.end():].strip():
+                fence = ""
+        heading = None if fence else _CHANGELOG_HEADING_RE.match(line)
+        if heading:
+            marker = _CHANGELOG_VERSION_RE.match(heading[2])
+            if marker or len(heading[1]) <= depth:
+                store_section()
+                version = marker[1] if marker else ""
+                depth = len(heading[1])
+                continue
+        if version:
+            lines.append(line)
+    store_section()
     return sections
 
 
-def _fetch_github_changelog_file(owner: str, repo: str) -> Optional[Dict]:
-    """CHANGELOG.md on the repository default branch, or None when it is
-    missing or has no version section."""
-    meta = gh_fetch_repo(owner, repo)
-    branch = "main"
-    if isinstance(meta, dict) and meta.get("default_branch"):
-        branch = str(meta["default_branch"])
-    data = _gh_get(f"/repos/{owner}/{repo}/contents/CHANGELOG.md?ref={urllib.parse.quote(branch)}")
-    if not isinstance(data, dict):
+def _changelog_link(value: Any, fallback: str) -> str:
+    """Expose a readable source URL without userinfo or signed query params."""
+    if not isinstance(value, str) or _url_scheme(value) not in ("http", "https") or not _url_host(value):
+        return fallback
+    return _strip_userinfo(urllib.parse.urlsplit(value)._replace(query="").geturl())
+
+
+def _fetch_github_changelog_file(
+    owner: str, repo: str, *, errors: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[Dict]:
+    """Read CHANGELOG.md from the default branch. Never guess a branch name."""
+    meta = _gh_get(
+        f"/repos/{owner}/{repo}",
+        on_failure=lambda code: _changelog_failure(errors, "github-repository", code),
+    )
+    branch = meta.get("default_branch") if isinstance(meta, dict) else None
+    if meta is not None and (not isinstance(meta, dict) or (branch is not None and not isinstance(branch, str))):
+        _changelog_failure(errors, "github-repository", 200)
+        branch = None
+    # Without a ref the contents API selects the default branch itself.
+    ref = urllib.parse.urlencode({"ref": branch}) if branch else ""
+    path = f"/repos/{owner}/{repo}/contents/CHANGELOG.md"
+    provider = "github-changelog"
+    data = _gh_get(
+        f"{path}?{ref}" if ref else path,
+        on_failure=lambda code: _changelog_failure(errors, provider, code),
+    )
+    if data is None:
         return None
-    raw = data.get("content") or ""
+    raw = data.get("content") if isinstance(data, dict) else None
+    if not isinstance(raw, str) or data.get("encoding") not in (None, "base64", "utf-8"):
+        _changelog_failure(errors, provider, 200)
+        return None
+    text = raw
     if data.get("encoding") == "base64":
         try:
-            text = base64.b64decode(raw).decode("utf-8", errors="replace")
-        except Exception:
+            text = base64.b64decode("".join(raw.split()), validate=True).decode("utf-8")
+        except ValueError:
+            _changelog_failure(errors, provider, 200)
             return None
-    elif isinstance(raw, str):
-        text = raw
-    else:
-        return None
     sections = _parse_changelog_markdown(text)
     if not sections:
         return None
-    file_url = data.get("html_url") or f"https://github.com/{owner}/{repo}/blob/{branch}/CHANGELOG.md"
+    repo_url = f"https://github.com/{owner}/{repo}"
+    file_url = _changelog_link(
+        data.get("html_url"), f"{repo_url}/blob/{branch or 'HEAD'}/CHANGELOG.md",
+    )
     return {
-        "repositoryUrl": f"https://github.com/{owner}/{repo}",
+        "repositoryUrl": repo_url,
         "changelogUrl": file_url,
-        "entries": _changelog_entries_from_sections(sections, lambda _v: file_url),
+        "entries": _changelog_entries_from_sections(sections, provider, lambda _v: file_url),
     }
 
 
-def _release_entries(releases: List[Dict]) -> Dict[str, Dict]:
+def _release_entries(
+    releases: List[Dict], repo_url: str, artifact_id: str, errors: Optional[List[Dict[str, Any]]],
+) -> Dict[str, Dict]:
+    # A monorepo can release unrelated modules with the same version. Strip
+    # only a version prefix, the requested artifact or the repository name.
+    names = (re.escape(artifact_id), re.escape(repo_url.rsplit("/", 1)[-1]))
+    prefix = re.compile(rf"^(?:(?:release|{names[0]}|{names[1]})[-_/])?v?(?=[0-9])", re.I)
     entries: Dict[str, Dict] = {}
     for rel in releases:
-        tag = rel.get("tag_name", "")
-        # Strip leading non-digits (v / release- / artifact- prefixes).
-        candidate = re.sub(r"^[^0-9]*", "", tag)
-        key = candidate if candidate else tag
-        entry: Dict = {}
-        if rel.get("html_url"):
-            entry["releaseUrl"] = rel["html_url"]
-        if rel.get("body"):
-            entry["body"] = rel["body"]
-        # Keep bare version keys even without body so range mapping stays stable.
-        entries[key] = entry
-        if tag != key:
-            entries[tag] = entry
+        if isinstance(rel, dict) and rel.get("draft"):
+            continue
+        tag = rel.get("tag_name") if isinstance(rel, dict) else None
+        if not isinstance(tag, str) or not tag:
+            _changelog_failure(errors, "github-releases", 200)
+            continue
+        candidate = prefix.sub("", tag, count=1)
+        url = _changelog_link(
+            rel.get("html_url"), f"{repo_url}/releases/tag/{urllib.parse.quote(tag, safe='')}",
+        )
+        entry = {"provider": "github-releases", "releaseUrl": url}
+        body = rel.get("body")
+        if isinstance(body, str) and body.strip():
+            entry["body"] = body
+        elif body is not None and not isinstance(body, str):
+            _changelog_failure(errors, "github-releases", 200)
+        for key in (candidate, tag):
+            if key and (key not in entries or not entries[key].get("body")):
+                entries[key] = entry
     return entries
 
 
 def _fetch_github_changelog(
-    group_id: str, artifact_id: str, to_version: str, ctx: "ResolutionContext"
+    group_id: str, artifact_id: str, to_version: str, ctx: "ResolutionContext",
+    versions: List[str], errors: Optional[List[Dict[str, Any]]],
 ) -> Optional[Dict]:
-    """GitHub releases, then CHANGELOG.md when no release body is usable."""
-    gh_repo = discover_github_repo(group_id, artifact_id, to_version, ctx)
+    """Keep release evidence and fill gaps from the default-branch file."""
+    capability = _external_capability("github")
+    if capability:
+        _changelog_failure(errors, "github-releases", reason=capability)
+        return None
+    gh_repo = discover_github_repo(group_id, artifact_id, to_version, ctx, errors=errors)
     if not gh_repo:
         return None
     owner, repo = gh_repo["owner"], gh_repo["repo"]
-    releases = gh_fetch_releases(owner, repo)
-    entries = _release_entries(releases)
-    if any(entry.get("body") for entry in entries.values()):
-        return {
-            "repositoryUrl": f"https://github.com/{owner}/{repo}",
-            "entries": entries,
-        }
-    fallback = _fetch_github_changelog_file(owner, repo)
-    if fallback is not None:
-        return fallback
-    return {
-        "repositoryUrl": f"https://github.com/{owner}/{repo}",
-        "entries": entries,
-    }
+    repo_url = f"https://github.com/{owner}/{repo}"
+    releases = _gh_get(
+        f"/repos/{owner}/{repo}/releases?per_page=100",
+        on_failure=lambda code: _changelog_failure(errors, "github-releases", code),
+    )
+    if releases is not None and not isinstance(releases, list):
+        _changelog_failure(errors, "github-releases", 200)
+        releases = None
+    entries = _release_entries(releases or [], repo_url, artifact_id, errors)
+    result: Dict[str, Any] = {"repositoryUrl": repo_url, "entries": entries}
+    gaps = [v for v in versions if not entries.get(v, {}).get("body")]
+    if gaps:
+        fallback = _fetch_github_changelog_file(owner, repo, errors=errors)
+        if fallback:
+            for version in gaps:
+                section = fallback["entries"].get(version)
+                if section:
+                    entries[version] = section
+                    result["changelogUrl"] = fallback["changelogUrl"]
+        if len(releases or []) >= 100 and any(not entries.get(v, {}).get("body") for v in gaps):
+            _changelog_failure(errors, "github-releases", reason="pageLimit")
+    return result
 
 
 def _resolve_changelog(
-    group_id: str, artifact_id: str, to_version: str, ctx: "ResolutionContext"
+    group_id: str, artifact_id: str, to_version: str, ctx: "ResolutionContext",
+    *, versions: Optional[List[str]] = None, errors: Optional[List[Dict[str, Any]]] = None,
 ) -> Optional[Dict]:
-    """Provider selection: AndroidX → AGP → GitHub (first non-null wins)."""
+    """Prefer Android docs for matching versions, then GitHub for any gaps."""
+    wanted = versions if versions is not None else [to_version]
+    docs = None
     if is_androidx_artifact(group_id):
-        result = _fetch_androidx_changelog(group_id)
-        if result is not None:
-            return result
-    if is_agp_artifact(group_id):
-        result = _fetch_agp_changelog(to_version)
-        if result is not None:
-            return result
-    return _fetch_github_changelog(group_id, artifact_id, to_version, ctx)
+        docs = _fetch_androidx_changelog(group_id, errors=errors)
+    elif is_agp_artifact(group_id):
+        docs = _fetch_agp_changelog(to_version, errors=errors)
+    missing = [v for v in wanted if not docs or v not in docs["entries"]]
+    if not missing:
+        return docs
+    github = _fetch_github_changelog(group_id, artifact_id, to_version, ctx, missing, errors)
+    if not docs or len(missing) == len(wanted):
+        return github or docs
+    if github:
+        for version in missing:
+            if version in github["entries"]:
+                docs["entries"][version] = github["entries"][version]
+        if "changelogUrl" in github:
+            docs["changelogUrl"] = github["changelogUrl"]
+    return docs
 
 
-def _get_dependency_changes_impl(group_id: str, artifact_id: str, from_version: str, to_version: str, ctx: "ResolutionContext") -> Dict:
-    base: Dict[str, Any] = {
+def _get_dependency_changes_impl(
+    group_id: str, artifact_id: str, from_version: str, to_version: str,
+    ctx: "ResolutionContext",
+) -> Dict:
+    result: Dict[str, Any] = {
         "groupId": group_id,
         "artifactId": artifact_id,
         "fromVersion": from_version,
         "toVersion": to_version,
         "changes": [],
+        "retrievalStatus": "unavailable",
     }
     try:
         metadata = fetch_metadata(group_id, artifact_id, ctx)
-    except Exception as e:
-        return {**base, "error": str(e)}
-    # toVersion, including no-versions-in-range and repositoryNotFound after a
-    # successful fetch. An unlisted toVersion omits resolvedFrom.
-    _attach_version_provenance(base, metadata, to_version)
+    except _MetadataUnavailableError as exc:
+        _attach_version_provenance(result, exc.metadata, None)
+        result["error"] = str(exc)
+        return result
+    except Exception as exc:
+        result["error"] = f"{type(exc).__name__} reading Maven metadata"
+        return result
+    _attach_version_provenance(result, metadata, to_version)
+    versions = _filter_version_range(metadata["versions"], from_version, to_version)
+    if not versions:
+        result["error"] = f"No versions found between {from_version} and {to_version}"
+        if not result.get("repositoryErrors"):
+            result["retrievalStatus"] = "missing"
+        return result
 
-    versions_in_range = _filter_version_range(metadata["versions"], from_version, to_version)
-    if not versions_in_range:
-        return {**base, "error": f"No versions found between {from_version} and {to_version}"}
-
-    changelog = _resolve_changelog(group_id, artifact_id, to_version, ctx)
-    if not changelog:
-        out = {**base, "repositoryNotFound": True}
-        # Offline with no internal mirrors: changelog providers were skipped.
-        for svc in ("android_docs", "github"):
-            cap = _external_capability(svc)
-            if cap:
-                out["capabilityUnavailable"] = cap
-                break
-        return out
-
-    entries = changelog.get("entries") or {}
-    changes = []
-    for v in versions_in_range:
-        entry = entries.get(v)
-        if entry:
-            change = {"version": v}
-            if entry.get("releaseUrl"):
-                change["releaseUrl"] = entry["releaseUrl"]
-            if entry.get("body"):
-                change["body"] = entry["body"]
-            changes.append(change)
-        else:
-            changes.append({"version": v})
-
-    out = {
-        **base,
-        "repositoryUrl": changelog["repositoryUrl"],
-        "changes": changes,
-    }
-    if changelog.get("changelogUrl"):
-        out["changelogUrl"] = changelog["changelogUrl"]
-    return out
+    errors: List[Dict[str, Any]] = []
+    changelog = _resolve_changelog(
+        group_id, artifact_id, to_version, ctx, versions=versions, errors=errors,
+    )
+    entries = {}
+    if changelog:
+        result["repositoryUrl"] = changelog["repositoryUrl"]
+        if changelog.get("changelogUrl"):
+            result["changelogUrl"] = changelog["changelogUrl"]
+        entries = changelog["entries"]
+    else:
+        result["repositoryNotFound"] = True
+    # Keep every requested listing even when a provider failed or supplied
+    # notes for releases entirely outside the range.
+    result["changes"] = [{"version": v, **entries.get(v, {})} for v in versions]
+    count = sum(1 for row in result["changes"] if row.get("body"))
+    if errors:
+        result["providerErrors"] = errors
+        if not count:
+            for error in errors:
+                if error["reason"] in ("offline", "unreachable"):
+                    result["capabilityUnavailable"] = error["reason"]
+                    break
+    incomplete = bool(errors or result.get("repositoryErrors"))
+    if count:
+        covered = count == len(versions) and to_version in versions and not incomplete
+        result["retrievalStatus"] = "complete" if covered else "partial"
+    elif not incomplete:
+        result["retrievalStatus"] = "missing"
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -18324,7 +18454,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "get_dependency_changes",
-        "description": "Get changelog/release notes between two versions (AndroidX/AGP developer docs when applicable, else GitHub releases).",
+        "description": "Return release-note text and source links for listed versions in (fromVersion, toVersion]. Check retrievalStatus and providerErrors for gaps. The caller interprets the notes.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -18345,6 +18475,33 @@ TOOLS: List[Dict[str, Any]] = [
                 "artifactId": {"type": "string"},
                 "fromVersion": {"type": "string"},
                 "toVersion": {"type": "string"},
+                "retrievalStatus": {
+                    "type": "string",
+                    "enum": ["complete", "partial", "missing", "unavailable"],
+                    "description": "Coverage of release-note text across the requested range.",
+                },
+                "providerErrors": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "provider": {
+                                "type": "string",
+                                "enum": ["pom", "androidx", "agp", "github-repository",
+                                         "github-releases", "github-changelog"],
+                            },
+                            "reason": {
+                                "type": "string",
+                                "enum": ["http", "invalidResponse", "offline", "unreachable", "pageLimit"],
+                            },
+                            "status": {"type": "integer"},
+                        },
+                        "required": ["provider", "reason"],
+                    },
+                },
+                "repositoryNotFound": {"type": "boolean"},
+                "capabilityUnavailable": {"type": "string", "enum": ["offline", "unreachable"]},
+                "error": {"type": "string"},
                 "changes": {
                     "type": "array",
                     "items": {
@@ -18352,6 +18509,10 @@ TOOLS: List[Dict[str, Any]] = [
                         "properties": {
                             "version": {"type": "string"},
                             "body": {"type": "string"},
+                            "provider": {
+                                "type": "string",
+                                "enum": ["androidx", "agp", "github-releases", "github-changelog"],
+                            },
                             "releaseUrl": {"type": "string"},
                         },
                         "required": ["version"],
@@ -18365,7 +18526,7 @@ TOOLS: List[Dict[str, Any]] = [
                 "warnings": _WARNINGS_SCHEMA,
                 "changelogUrl": {"type": "string"},
             },
-            "required": ["groupId", "artifactId", "fromVersion", "toVersion", "changes"],
+            "required": ["groupId", "artifactId", "fromVersion", "toVersion", "retrievalStatus", "changes"],
         },
         "annotations": {"readOnlyHint": True, "openWorldHint": True},
     },
