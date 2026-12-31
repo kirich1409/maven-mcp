@@ -81,7 +81,13 @@ Returns `groupId`, `artifactId`, `version`, and `existenceStatus`: `exists`, `ab
 
 Goal: the dependencies the project declares.
 
-Returns `buildSystem`, `dependencies[]` (`groupId`, `artifactId`, `version`, where it is used), and `deadRepositoryHints`. A version here is the pin in the build. A declaration without a literal or resolved version can have `version: null`.
+Returns `buildSystem`, `dependencies[]` (`groupId`, `artifactId`, `version`, where it is used), and `deadRepositoryHints`. A declaration without a literal or resolved version can have `version: null`.
+
+For Gradle, a row with `resolvedBy: "gradle"` gives the selected `version`, one consuming `module` and the resolved `configuration`. Each entry in `sources[]` identifies a matching declaration in that module, its declaring configuration and its `requestedVersion` before selection. For example, `:app` might request `1.0` on `implementation` in `app/build.gradle.kts` and resolve `2.0` on `runtimeClasspath`. A platform or constraint can select a different version. A versionless declaration has `requestedVersion: null`.
+
+Direct declarations give a project-relative `file`. Catalog references give `tomlPath`, `catalogName` and `alias`. When several declarations could explain a usage or none was found, `sourceAmbiguous` is true, `sourceKind` is `gradle-resolved` and `source` is empty. Check the build before proposing an edit.
+
+Unused aliases, separate `buildSrc` and `build-logic` declarations, and other unmatched declarations keep their own `resolvedBy: "provenance"` rows. The Gradle conflict check excludes these rows.
 
 Maven scan and audit read application dependencies from `project/dependencies`. Plugin and plugin-management classpaths are outside that inventory. The scanner skips declarations inside profiles because it cannot determine the active profile set for a specific Maven invocation. When a POM contains profiles, both tools return `partial: true` and `mavenIssues[]`. Each issue gives a project-relative `path` and a `reason`. These diagnostics survive `onlyIssues` filtering.
 
@@ -94,6 +100,8 @@ For example, when `app/pom.xml` omits a dependency version and `parent/pom.xml` 
 ### `audit_project_dependencies`
 
 Goal: one report on the dependencies the project already has. Available updates are part of that report. The vulnerability, license, and health facts are about the pinned version, not about a version the server picked.
+
+The Gradle audit groups resolved usages by selected coordinate and version. `currentVersion` is that selected version. Check `usages[].sources` to see which declarations apply to each module and configuration. The row's `sources` includes all those declarations. Two modules pinning the same version in separate files yield one audit row with `sourceAmbiguous: true`, even when each individual usage has a clear target. Two references to the same catalog alias can share a single target. The convenience fields `module` and `configuration` are null when their values vary across usages.
 
 Each dependency carries the pin (`currentVersion`, `currentLine`, `currentStability`) and the `candidates` set from `compare_dependency_versions` for that pin. It does not carry one `latestVersion` or one `upgradeType`. Vulnerability, license, and health fields describe `currentVersion`. They do not describe a candidate. The model queries a candidate's advisories only when it is about to name that candidate, through `get_dependency_vulnerabilities`. `onlyIssues` keeps findings (a vulnerability, license signal, error or non-empty `candidates`) and incomplete requested checks. Each affected row lists `incompleteChecks` drawn from `versions`, `vulnerabilities` and `licenses`. Missing pins, partial version listings, unavailable OSV and unknown licenses leave the corresponding requested checks incomplete. A deadline before OSV sets `capabilityUnavailable: "deadline"` on skipped pins. Report any results that did arrive.
 

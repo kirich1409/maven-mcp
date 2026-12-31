@@ -78,6 +78,7 @@ class TestGenerateGradleResolveInitScript(unittest.TestCase):
             "===MAVEN_MCP_MODULE===",
             "===MAVEN_MCP_MODULE_END===",
             "===MAVEN_MCP_CONFIG===",
+            "===MAVEN_MCP_CONFIG_INPUT===",
             "===MAVEN_MCP_CONFIG_ERROR===",
             "===MAVEN_MCP_CONFIG_END===",
             "===MAVEN_MCP_BUILDENV===",
@@ -91,6 +92,7 @@ class TestGenerateGradleResolveInitScript(unittest.TestCase):
         self.assertIn("ResolvedDependencyResult", script)
         self.assertIn("ModuleComponentIdentifier", script)
         self.assertIn("canBeResolved", script)
+        self.assertIn("cfg.hierarchy", script)
         self.assertIn("projectsEvaluated", script)
 
     def test_resolution_runs_inside_project_mutable_state(self):
@@ -1704,8 +1706,8 @@ class TestGradleResolveSubprocessE2E(unittest.TestCase):
         self.assertEqual(result["resolvedBy"], "gradle")
 
 
-class TestPickBestProvenance(unittest.TestCase):
-    def test_catalog_wins_over_module_direct(self):
+class TestUsedCatalogProvenance(unittest.TestCase):
+    def test_referenced_alias_wins_over_direct_entry_without_usage(self):
         resolved = [{
             "groupId": "io.ktor",
             "artifactId": "ktor-client-core",

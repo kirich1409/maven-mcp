@@ -25,6 +25,12 @@ version-freshness or vulnerability checking.
    versions came from actual Gradle resolution (BOM/platform/constraints applied), not
    regex-guessed. A Maven-only project (no `gradlew`) is parsed from `pom.xml` directly.
 
+   For each Gradle usage, give its selected `version` and show a differing
+   `sources[].requestedVersion` beside the declaring file, configuration or catalog alias.
+   Keep rows from different modules separate. If `sourceAmbiguous` is true, list the
+   possible declarations or say none matched. Keep `resolvedBy: "provenance"` rows,
+   including unused aliases, separate from the versions selected by Gradle.
+
    For Maven, state that the inventory covers project dependencies and excludes plugin
    classpaths. If `mavenIssues` is present, give each `path` and `reason`. Profile activation
    depends on the Maven invocation. Do not describe a partial scan as a complete inventory.
@@ -33,7 +39,8 @@ version-freshness or vulnerability checking.
    POM or imported BOM from `managedBy`. A sibling module can use a different version.
 
 2. Present the inventory grouped by `sourceKind` (`catalog-library` / `catalog-plugin` /
-   `module-direct` / `plugins-dsl` / `buildscript-classpath` / `gradle-resolved`), each with
+   `module-direct` / `plugins-dsl` / `buildscript-classpath` / `buildsrc` /
+   `convention-plugin` / `gradle-resolved`), each with
    its declared/resolved version, module, and configuration.
 
 3. Surface `deadRepositoryHints` when present (e.g. a lingering `jcenter()` declaration —

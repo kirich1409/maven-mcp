@@ -1567,8 +1567,14 @@ class TestScanProjectBuildSrc(unittest.TestCase):
         self.assertEqual(len(ktor_deps), 1)
         self.assertEqual(ktor_deps[0]["source"]["kind"], "module-direct")
         self.assertEqual(ktor_deps[0]["source"]["module"], ":app")
-        self.assertEqual(len(javapoet_deps), 1)
-        self.assertEqual(javapoet_deps[0]["source"]["kind"], "buildsrc")
+        # The root's selected GAV and the buildSrc declaration are separate.
+        # A null module on both does not make buildSrc an edit target.
+        self.assertEqual(len(javapoet_deps), 2)
+        root_dep = next(d for d in javapoet_deps if d["resolvedBy"] == "gradle")
+        self.assertTrue(root_dep["sourceAmbiguous"])
+        self.assertEqual(root_dep["sources"], [])
+        standalone = next(d for d in javapoet_deps if d["resolvedBy"] == "provenance")
+        self.assertEqual(standalone["source"]["kind"], "buildsrc")
         buildsrc_file_entries = [
             d for d in result["dependencies"]
             if d["source"].get("file") == "buildSrc/build.gradle.kts"
