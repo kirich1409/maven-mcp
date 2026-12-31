@@ -17,6 +17,11 @@ dependencies = []
 [project.scripts]
 maven-mcp = "server:main"
 
+# Keep the sdist reproducible and self-contained. Hatchling additionally
+# supplies the build metadata, README, license and generated PKG-INFO.
+[tool.hatch.build.targets.sdist]
+only-include = ["plugin/server/server.py", "plugin/server/compat-matrices.json"]
+
 [tool.hatch.build.targets.wheel]
 only-include = ["plugin/server/server.py"]
 
