@@ -18055,6 +18055,7 @@ def handle_verify_coordinates(args: Dict) -> Any:
 
 
 
+@_with_observed_at
 def handle_check_version_compatibility(args: Dict) -> Any:
     """Validate Spring Boot BOM / Android-Kotlin-Gradle-JDK / javax→jakarta (#285)."""
     spring_boot = args.get("springBoot")
@@ -18846,6 +18847,7 @@ TOOLS: List[Dict[str, Any]] = [
         "outputSchema": {
             "type": "object",
             "properties": {
+                "observedAt": _OBSERVED_AT_SCHEMA,
                 "compatible": {"type": "boolean"},
                 "conflicts": {
                     "type": "array",

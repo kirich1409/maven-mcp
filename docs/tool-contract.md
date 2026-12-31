@@ -206,6 +206,8 @@ Returns the floors it could read. A missing AAR or a missing floor omits that fi
 
 Goal: whether the toolchain and dependency versions the caller passed contradict a shipped matrix or a Spring Boot BOM.
 
+When a Spring Boot BOM comes from the disk cache, `observedAt` dates the cached evidence. Checks that only read the bundled compatibility matrices omit this field.
+
 Returns `compatible`, `conflicts[]` (`kind`, `requested`, `expected`, `suggestion`, `reference`), and `notes[]`. `suggestion` is the matrix or BOM value. The model decides whether to apply it. An unknown AGP or Kotlin line is a note, not a conflict.
 
 ### `get_eol_status`

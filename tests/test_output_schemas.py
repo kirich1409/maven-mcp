@@ -771,6 +771,28 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
         self.assertEqual(out["buildSystem"], "maven")
         self.assertEqual(out["dependencies"][0]["artifactId"], "lib")
 
+    def test_check_version_compatibility_cached_spring_boot_bom(self):
+        pom = b"""<project><groupId>org.springframework.boot</groupId>
+          <artifactId>spring-boot-dependencies</artifactId><version>3.2.0</version>
+          <dependencyManagement><dependencies><dependency><groupId>test</groupId>
+          <artifactId>library</artifactId><version>1.0</version></dependency>
+          </dependencies></dependencyManagement></project>"""
+        args = {
+            "springBoot": "3.2.0",
+            "dependencies": [{"groupId": "test", "artifactId": "library", "version": "2.0"}],
+        }
+        with unittest.mock.patch.object(server, "build_resolution_context", return_value=empty_ctx()), \
+                unittest.mock.patch.object(server, "http_get", return_value=(200, pom)) as request:
+            live = server.handle_check_version_compatibility(args)
+            warm = self._dispatch("check_version_compatibility", args, other_responses=[live])
+        request.assert_called_once()
+        self.assertNotIn("observedAt", live)
+        self.assertFalse(warm["compatible"])
+        self.assertTrue(warm.pop("observedAt").endswith("Z"))
+        self.assertEqual(warm, live)
+        local = server.handle_check_version_compatibility({"android": {"agp": "8.0", "gradle": "7.0"}})
+        self.assertNotIn("observedAt", local)
+
     def test_search_artifacts(self):
         solr = {
             "response": {"docs": [{
