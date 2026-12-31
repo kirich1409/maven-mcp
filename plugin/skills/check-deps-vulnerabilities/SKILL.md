@@ -35,6 +35,8 @@ severity/summary from a raw OSV querybatch response while the MCP tool works.
 
 List dependencies with `capabilityUnavailable` separately as unverified. Keep any known findings, including first-page findings on a `truncated` row. A failed batch does not invalidate successful siblings.
 
+Report each advisory with `detailsUnavailable` even if its severity is unknown. Say whether a cap, deadline or provider failure prevented lookup. Carry `summary.advisoriesWithoutDetails` from the audit when available. Missing details cannot show whether a fix exists.
+
 Sort: CRITICAL → HIGH → MEDIUM → LOW → unknown, then lexicographic by
 `groupId:artifactId`.
 

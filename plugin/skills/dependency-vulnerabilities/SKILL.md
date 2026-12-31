@@ -43,7 +43,7 @@ scan.
    `fixesAllKnown` is false, a version that fixes every known issue on that package and line
    is not known — surface `reason` and do not recommend a version.
 
-**Coverage**. Check each row's `capabilityUnavailable` before reporting no findings. A malformed or mismatched OSV batch leaves all its coordinates unverified. Report those coordinates separately and keep findings from successful batches. A `truncated` row may have additional advisories.
+**Coverage**. Check each row's `capabilityUnavailable` before reporting no findings. A malformed or mismatched OSV batch leaves all its coordinates unverified. Report those coordinates separately and keep findings from successful batches. A `truncated` row may have additional advisories. Keep IDs and malicious flags when `detailsUnavailable` reports a cap, deadline or provider failure. Only say that no fix was reported when the advisory details were actually retrieved.
 
 **Disclaimer (always mention once):** OSV does not cover shaded/uber JARs — a dependency
 bundled inside a fat JAR may carry CVEs this check will not surface.

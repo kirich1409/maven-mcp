@@ -606,6 +606,7 @@ def http_post_json(
     payload: Any,
     headers: Optional[Dict[str, str]] = None,
     timeout: Optional[float] = None,
+    deadline_monotonic: Optional[float] = None,
 ) -> Tuple[int, bytes]:
     _assert_http_url(url)
     data = json.dumps(payload).encode()
@@ -613,7 +614,7 @@ def http_post_json(
     if headers:
         h.update(headers)
     req = urllib.request.Request(url, data=data, headers=h, method="POST")
-    return _request_with_retry(req, timeout=timeout)
+    return _request_with_retry(req, timeout=timeout, deadline_monotonic=deadline_monotonic)
 
 
 def http_post_bytes(
@@ -5816,6 +5817,9 @@ def get_vulnerability_paths(
     if osv_capability:
         result["partial"] = True
         result.setdefault("capabilityUnavailable", osv_capability)
+    if any(v.get("detailsUnavailable") for hits in vulns_by_key.values() for v in hits):
+        result["partial"] = True
+        notes.append("Some OSV advisory details were unavailable.")
 
     if notes:
         result["notes"] = notes
@@ -6445,6 +6449,8 @@ def _upgrade_vuln_item(
     }
     if raw.get("severity"):
         item["severity"] = raw["severity"]
+    if raw.get("detailsUnavailable"):
+        item["detailsUnavailable"] = raw["detailsUnavailable"]
     fixed = raw.get("fixedVersion")
     if isinstance(fixed, str) and fixed.strip():
         item["fixedVersion"] = fixed
@@ -6874,6 +6880,7 @@ def _advisory_for_upgrade(
     vulnerabilities: Optional[Dict[str, Any]] = None,
     license_delta: Optional[Dict[str, Any]] = None,
     fixes_incomplete: bool = False,
+    details_incomplete: bool = False,
     capability_unavailable: Optional[str] = None,
     input_truncated: bool = False,
 ) -> Dict[str, Any]:
@@ -6963,6 +6970,8 @@ def _advisory_for_upgrade(
         review_notes.append("A before-version was not queried; fixes are incomplete.")
     if capability:
         review_notes.append("A required OSV or license fetch was unavailable.")
+    if details_incomplete:
+        review_notes.append("Some OSV advisory details were unavailable.")
     if input_truncated or dependencies_truncated:
         review_notes.append("The closure diff or the OSV input was truncated.")
     if license_truncated:
@@ -7056,7 +7065,7 @@ def _advisory_for_upgrade(
         notes = ["OSV was not queried for the target, so this is not a clean compare."]
 
     partial = advisory == "unknown" or bool(
-        not diff_reliable or fixes_incomplete or capability
+        not diff_reliable or fixes_incomplete or details_incomplete or capability
         or input_truncated or dependencies_truncated or license_truncated
     )
     result: Dict[str, Any] = {
@@ -8397,6 +8406,9 @@ def compare_upgrade_closure(args: Dict) -> Dict[str, Any]:
         vulnerabilities=classified["vulnerabilities"],
         license_delta=license_delta,
         fixes_incomplete=bool(classified.get("fixesIncomplete")),
+        details_incomplete=any(
+            v.get("detailsUnavailable") for record in records for v in record.get("vulnerabilities", [])
+        ),
         capability_unavailable=classified.get("capabilityUnavailable"),
         input_truncated=bool(classified.get("inputTruncated") or selected.get("truncated")),
     )
@@ -11470,48 +11482,70 @@ def _is_malicious_id(vuln_id: str) -> bool:
     return vuln_id.startswith("MAL-")
 
 
-def _fetch_osv_vuln(vuln_id: str) -> Optional[Dict]:
-    """GET /v1/vulns/{id}. Returns the parsed vuln dict, or None on any failure."""
+def _osv_request_limits(deadline: Optional[float]) -> Tuple[float, Optional[float]]:
+    """Bound the socket timeout and the retry loop to the same remaining time."""
+    if deadline is None:
+        return HTTP_TIMEOUT_EXTERNAL, None
+    remaining = deadline - _now()
+    return min(HTTP_TIMEOUT_EXTERNAL, remaining), time.monotonic() + remaining
+
+
+def _fetch_osv_vuln(vuln_id: str, deadline: Optional[float] = None) -> Optional[Dict]:
+    """Fetch one complete advisory. Never let a malformed GET mask its bare ID."""
     if _external_capability("osv"):
         return None
     url = _osv_vuln_url(vuln_id)
     try:
-        status, body = http_get(url, timeout=HTTP_TIMEOUT_EXTERNAL)
+        timeout, mono_deadline = _osv_request_limits(deadline)
+        if timeout <= 0:
+            return None
+        status, body = http_get(url, timeout=timeout, deadline_monotonic=mono_deadline)
         if status != 200:
             return None
         data = json.loads(body)
-        return data if isinstance(data, dict) else None
+        if not isinstance(data, dict) or data.get("id") != vuln_id:
+            return None
+        withdrawn = data.get("withdrawn")
+        if withdrawn is not None:
+            return data if isinstance(withdrawn, str) and withdrawn.strip() else None
+        # A querybatch stub echoed as the GET result has no advisory details.
+        if not any(k in data for k in ("affected", "summary", "details", "severity", "database_specific")):
+            return None
+        if not isinstance(data.get("summary", ""), str):
+            return None
+        for key in ("affected", "references", "severity"):
+            values = data.get(key, [])
+            if not isinstance(values, list) or not all(isinstance(v, dict) for v in values):
+                return None
+        if not all(isinstance(ref.get("url", ""), str) for ref in data.get("references", [])):
+            return None
+        details = data.get("database_specific", {})
+        if not isinstance(details, dict) or not isinstance(details.get("severity", ""), str):
+            return None
+        return data
     except Exception:
         return None
 
 
 def _hydrate_osv_vulns(
     vuln_ids: List[str], deadline: Optional[float] = None,
-) -> Dict[str, Dict]:
-    """Fetch full OSV records for unique IDs (first-seen order), capped.
-
-    Returns id → full vuln dict for successful hydrations only. IDs skipped by
-    the cap, a passed ``deadline``, or failed fetches are absent — callers keep
-    the bare querybatch entry for those. Counts each network attempt toward
-    MAX_OSV_VULN_HYDRATIONS (same operational-bound pattern as
-    MAX_GATED_SOLR_CALLS_PER_BATCH).
-    """
-    out: Dict[str, Dict] = {}
-    seen: set = set()
-    attempts = 0
-    for vid in vuln_ids:
-        if not vid or vid in seen:
-            continue
-        seen.add(vid)
-        if attempts >= MAX_OSV_VULN_HYDRATIONS:
-            continue
-        if deadline is not None and _now() >= deadline:
-            break
-        attempts += 1
-        full = _fetch_osv_vuln(vid)
-        if full is not None:
-            out[vid] = full
-    return out
+) -> Tuple[Dict[str, Dict], Dict[str, str]]:
+    """Record full advisories and reasons for missing details once per unique ID."""
+    hydrated: Dict[str, Dict] = {}
+    missing: Dict[str, str] = {}
+    for index, vid in enumerate(dict.fromkeys(vuln_ids)):
+        if index >= MAX_OSV_VULN_HYDRATIONS:
+            missing[vid] = "cap"
+        elif deadline is not None and _now() >= deadline:
+            missing[vid] = "deadline"
+        else:
+            full = _fetch_osv_vuln(vid, deadline)
+            if full is None:
+                expired = deadline is not None and _now() >= deadline
+                missing[vid] = "deadline" if expired else "provider"
+            else:
+                hydrated[vid] = full
+    return hydrated, missing
 
 
 def _vuln_info_from_osv(
@@ -11567,6 +11601,13 @@ def _compute_safe_upgrade(vulnerabilities: List[Dict]) -> Optional[Dict[str, Any
     if not vulnerabilities:
         return None
 
+    missing_details = [v["id"] for v in vulnerabilities if v.get("detailsUnavailable")]
+    if missing_details:
+        return {
+            "fixesAllKnown": False,
+            "reason": "advisory details unavailable for: " + ", ".join(missing_details),
+        }
+
     fixed_versions: List[str] = []
     unresolved_ids: List[str] = []
     for v in vulnerabilities:
@@ -11600,7 +11641,7 @@ def _compute_safe_upgrade(vulnerabilities: List[Dict]) -> Optional[Dict[str, Any
 
 
 def query_osv_batch(deps: List[Dict], deadline: Optional[float] = None) -> List[Dict]:
-    """Return one row per GAV in input order, including failed rows.
+    """Return one row per GAV in input order, including failed and unsent rows.
 
     Validate whole chunks before matching IDs to packages. A failed chunk does
     not invalidate its siblings. Fetch details once per unique ID across chunks.
@@ -11613,26 +11654,29 @@ def query_osv_batch(deps: List[Dict], deadline: Optional[float] = None) -> List[
 
     bare_pairs: List[Tuple[Dict, List[Dict]]] = []
     for start in range(0, len(deps), OSV_QUERYBATCH_MAX):
+        if deadline is not None and _now() >= deadline:
+            bare_pairs.extend(({**d, "capabilityUnavailable": "deadline"}, []) for d in deps[start:])
+            break
         chunk = deps[start:start + OSV_QUERYBATCH_MAX]
-        pairs, failure = _query_osv_batch_chunk_bare(chunk)
+        pairs, failure = _query_osv_batch_chunk_bare(chunk, deadline)
         if failure:
             bare_pairs.extend(({**dep, "capabilityUnavailable": failure}, []) for dep in chunk)
         else:
             bare_pairs.extend(pairs)
 
     ids = [v["id"] for _, vulns in bare_pairs for v in vulns]
-    hydrated = _hydrate_osv_vulns(ids, deadline)
+    hydrated, missing = _hydrate_osv_vulns(ids, deadline)
     out: List[Dict] = []
     for dep, vulns_raw in bare_pairs:
         vulns = []
         for v in vulns_raw:
             vid = v["id"]
             full = hydrated.get(vid, {"id": vid})
-            if full.get("id") != vid:
-                full = {"id": vid}
             if full.get("withdrawn") is not None:
                 continue
             info = _vuln_info_from_osv(full, dep["groupId"], dep["artifactId"], dep["version"])
+            if vid in missing:
+                info["detailsUnavailable"] = missing[vid]
             vulns.append(info)
         out.append({**dep, "vulnerabilities": vulns})
     return out
@@ -11659,21 +11703,26 @@ def _valid_osv_result(result: Any) -> bool:
 
 
 def _query_osv_batch_chunk_bare(
-    deps: List[Dict],
+    deps: List[Dict], deadline: Optional[float] = None,
 ) -> Tuple[List[Tuple[Dict, List[Dict]]], Optional[str]]:
     """POST one querybatch. An ambiguous response cannot be matched by position."""
     queries = [
         {"package": {"name": f"{d['groupId']}:{d['artifactId']}", "ecosystem": "Maven"}, "version": d["version"]}
         for d in deps
     ]
+    timeout, mono_deadline = _osv_request_limits(deadline)
+    if timeout <= 0:
+        return [], "deadline"
     try:
         status, body = http_post_json(
-            _osv_querybatch_url(), {"queries": queries}, timeout=HTTP_TIMEOUT_EXTERNAL,
+            _osv_querybatch_url(), {"queries": queries},
+            timeout=timeout, deadline_monotonic=mono_deadline,
         )
     except Exception:
-        return [], "unreachable"
+        status, body = 0, b""
     if status != 200:
-        return [], "unreachable"
+        expired = deadline is not None and _now() >= deadline
+        return [], "deadline" if expired else "unreachable"
     try:
         data = json.loads(body)
     except (ValueError, RecursionError):
@@ -16540,6 +16589,8 @@ def handle_get_dependency_vulnerabilities(args: Dict) -> Any:
             capability = entry["capabilityUnavailable"]
         results.append(entry)
     out: Dict[str, Any] = {"results": results}
+    if capability or any(v.get("detailsUnavailable") for row in results for v in row["vulnerabilities"]):
+        out["partial"] = True
     return _with_capability(out, capability)
 
 
@@ -16903,12 +16954,15 @@ def _audit_summary(
 
     incomplete = 0
     check_count = 0
+    missing_details = 0
     for row in rows:
         gaps = []
         if "candidates" not in row or row.get("error") or row.get("repositoryErrors"):
             gaps.append("versions")
+        missing = sum(1 for v in row.get("vulnerabilities", []) if v.get("detailsUnavailable"))
+        missing_details += missing
         if include_vulns and (
-            "vulnerabilities" not in row or row.get("capabilityUnavailable")
+            "vulnerabilities" not in row or row.get("capabilityUnavailable") or missing
         ):
             gaps.append("vulnerabilities")
         if include_licenses and (
@@ -16925,6 +16979,7 @@ def _audit_summary(
         "vulnerable": sum(1 for row in rows if row.get("vulnerabilities")),
         "incomplete": incomplete,
         "incompleteChecks": check_count,
+        "advisoriesWithoutDetails": missing_details,
         "disabledChecks": disabled,
     }
 
@@ -17223,11 +17278,8 @@ def handle_audit_project_dependencies(args: Dict) -> Any:
                         "id": v["id"],
                         "severity": v.get("severity"),
                         "fixedVersion": v.get("fixedVersion"),
-                        # Forwarded explicitly (#322): this dict is a narrower
-                        # reconstruction of query_osv_batch's vuln_info, not a
-                        # pass-through, so a new vuln_info field does not reach here
-                        # for free.
                         "malicious": v.get("malicious", False),
+                        **({"detailsUnavailable": v["detailsUnavailable"]} if v.get("detailsUnavailable") else {}),
                     }
                     for v in vuln_results[i].get("vulnerabilities", [])
                 ]
@@ -17353,7 +17405,7 @@ def handle_audit_project_dependencies(args: Dict) -> Any:
         out["gradleErrors"] = list(scan["gradleErrors"])
     if scan.get("mavenIssues"):
         out["mavenIssues"] = scan["mavenIssues"]
-    if scan.get("partial") or osv_capability:
+    if scan.get("partial") or osv_capability or summary["advisoriesWithoutDetails"]:
         out["partial"] = True
     if resolution_failed:
         resolution_notes = list(scan.get("notes") or [])
@@ -17852,6 +17904,12 @@ _REPOSITORY_ERROR_SCHEMA: Dict[str, Any] = {
     "required": ["url", "message"],
 }
 _WARNINGS_SCHEMA: Dict[str, Any] = {"type": "array", "items": {"type": "string"}}
+_OSV_DETAILS_UNAVAILABLE_SCHEMA: Dict[str, Any] = {
+    "type": "string",
+    "enum": ["cap", "deadline", "provider"],
+    "description": "Cause of missing advisory details. The ID remains a finding.",
+}
+
 _MAVEN_ISSUES_SCHEMA: Dict[str, Any] = {
     "type": "array",
     "items": {
@@ -17874,6 +17932,7 @@ _VULN_ITEM_SCHEMA: Dict[str, Any] = {
         "malicious": {"type": "boolean"},
         "severity": {"type": "string"},
         "fixedVersion": {"type": "string"},
+        "detailsUnavailable": _OSV_DETAILS_UNAVAILABLE_SCHEMA,
     },
     "required": ["id", "summary", "malicious"],
 }
@@ -18428,7 +18487,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "get_dependency_vulnerabilities",
-        "description": "Check dependencies for known vulnerabilities using the OSV.dev database. Each dependency requires a pinned version — OSV lookups are version-specific and version-less coordinates are not queried. An empty vulnerabilities list only indicates no known advisory if that row has no capabilityUnavailable. Invalid or incomplete OSV batches leave the affected coordinates unverified. OSV coverage is incomplete and reporting can lag disclosure. When ≥1 vulnerability is found, a per-dependency safeUpgrade candidate is synthesized from the already-fetched fixed-version data (the highest fixed version across all known CVEs) — ADVISORY ONLY, a candidate to verify, never a guaranteed-safe pin; fixesAllKnown is false when at least one CVE has no known fix.",
+        "description": "Check dependencies for known vulnerabilities using the OSV.dev database. Each dependency requires a pinned version — OSV lookups are version-specific and version-less coordinates are not queried. An empty vulnerabilities list only indicates no known advisory if that row has no capabilityUnavailable. Invalid or incomplete OSV batches leave the affected coordinates unverified. OSV coverage is incomplete and reporting can lag disclosure. detailsUnavailable means the advisory ID is known but its details could not be loaded. When ≥1 vulnerability is found, a per-dependency safeUpgrade candidate is synthesized from the already-fetched fixed-version data (the highest fixed version across all known CVEs) — ADVISORY ONLY, a candidate to verify, never a guaranteed-safe pin; fixesAllKnown is false when at least one CVE has no known fix.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -18480,6 +18539,7 @@ TOOLS: List[Dict[str, Any]] = [
                         "required": ["groupId", "artifactId", "version", "vulnerabilities", "vulnerabilityCount"],
                     },
                 },
+                "partial": {"type": "boolean"},
                 "capabilityUnavailable": {"type": "string"},
             },
             "required": ["results"],
@@ -18727,7 +18787,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "audit_project_dependencies",
-        "description": "Orchestrates a full dependency audit: scans project build files, returns candidate versions newer than each pin, and optionally queries OSV.dev for vulnerabilities of the pinned versions. Optional includeLicenses adds license categorization, summary, and newLicenseCategories (categories unique in the scanned set). Optional onlyIssues keeps findings and incomplete checks. Summary counts cover the full scan. Incomplete counts can overlap with findings. Disabled checks are listed separately.",
+        "description": "Orchestrates a full dependency audit: scans project build files, returns candidate versions newer than each pin, and optionally queries OSV.dev for vulnerabilities of the pinned versions. Optional includeLicenses adds license categorization, summary, and newLicenseCategories (categories unique in the scanned set). Optional onlyIssues keeps findings and incomplete checks. Summary counts cover the full scan. Incomplete counts can overlap with findings. Disabled checks are listed separately. Findings without details keep their IDs and count toward summary.advisoriesWithoutDetails.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -18769,7 +18829,20 @@ TOOLS: List[Dict[str, Any]] = [
                                 "type": "array",
                                 "items": {"type": "string", "enum": ["versions", "vulnerabilities", "licenses"]},
                             },
-                            "vulnerabilities": {"type": "array", "items": {"type": "object"}},
+                            "vulnerabilities": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "id": {"type": "string"},
+                                        "severity": {"type": ["string", "null"]},
+                                        "fixedVersion": {"type": ["string", "null"]},
+                                        "malicious": {"type": "boolean"},
+                                        "detailsUnavailable": _OSV_DETAILS_UNAVAILABLE_SCHEMA,
+                                    },
+                                    "required": ["id", "malicious"],
+                                },
+                            },
                         },
                         "required": [
                             "groupId", "artifactId", "source", "usages", "module", "configuration",
@@ -18784,6 +18857,7 @@ TOOLS: List[Dict[str, Any]] = [
                         "total": {"type": "integer"},
                         "upgradeable": {"type": "integer"},
                         "vulnerable": {"type": "integer"},
+                        "advisoriesWithoutDetails": {"type": "integer", "description": "Reported findings missing details, counted per dependency."},
                         "incomplete": {"type": "integer", "description": "Rows with one or more incomplete requested checks."},
                         "incompleteChecks": {"type": "integer", "description": "Total number of incomplete checks across all rows."},
                         "disabledChecks": {
@@ -18793,7 +18867,7 @@ TOOLS: List[Dict[str, Any]] = [
                         "withIssues": {"type": "integer", "description": "Rows with findings or incomplete checks, counted once."},
                         "clean": {"type": "integer", "description": "Rows with no findings and complete requested checks."},
                     },
-                    "required": ["total", "upgradeable", "vulnerable", "incomplete", "incompleteChecks", "disabledChecks"],
+                    "required": ["total", "upgradeable", "vulnerable", "incomplete", "incompleteChecks", "disabledChecks", "advisoriesWithoutDetails"],
                 },
             },
             "required": ["buildSystem", "dependencies", "summary"],

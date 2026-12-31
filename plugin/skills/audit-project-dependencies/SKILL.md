@@ -39,6 +39,7 @@ hand.
      Apache/MIT tree).
    - Lead with `summary.total`, `upgradeable`, `vulnerable` and `incomplete`. The last number counts dependencies with at least one incomplete requested check. `summary.incompleteChecks` counts all gaps. Report `summary.disabledChecks` separately. A disabled vulnerability check provides no evidence about advisories.
    - Show each affected row's `incompleteChecks` and any `error`, `repositoryErrors` or `capabilityUnavailable`. Keep known candidates and findings even when another check failed. A deadline, outage or malformed response leaves coverage incomplete.
+   - Report `summary.advisoriesWithoutDetails` even if severity or fix information is absent. Keep the advisory ID and `malicious` flag. Explain `detailsUnavailable` as a lookup cap, deadline or provider failure. Missing details leave the fix unknown.
    - With `onlyIssues`, use `summary.withIssues` and `summary.clean` as returned. A dependency can have both an upgrade and incomplete checks. Count it once and limit any clean claim to the checks the caller requested.
 
 3. Follow the same confirm-before-edit discipline as `/check-deps` if the user wants
