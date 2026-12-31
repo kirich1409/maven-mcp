@@ -33,6 +33,15 @@ from fixtures.version_catalogs import (
 
 class ClassifyVersionTest(unittest.TestCase):
 
+    def test_longer_words_do_not_match_prerelease_prefixes(self):
+        for token in ("market", "mockito", "micronaut", "crypto", "rcp", "alphabet", "betamax"):
+            with self.subTest(token=token):
+                version = "1.0.0-" + token
+                self.assertIsNone(server.classify_version(version))
+                self.assertEqual(server.select_candidates([version], "0.9.0"), [
+                    {"version": version, "line": token, "distance": "other"},
+                ])
+
     def test_classifies_stable(self):
         # mirrors classify.test.ts: "classifies stable versions"
         self.assertEqual(server.classify_version("3.5.11"), "stable")

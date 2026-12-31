@@ -227,6 +227,8 @@ _FIXTURES = {
         "latestVersion": "4.12.0",
         "stability": "stable",
         "allVersionsCount": 42,
+        "line": "release",
+        "availableLines": [{"line": "release", "version": "4.12.0"}],
         "resolvedFrom": {"url": "https://repo1.maven.org/maven2/", "scope": "dependency", "viaPublicFallback": False},
     },
     "check_version_exists": {

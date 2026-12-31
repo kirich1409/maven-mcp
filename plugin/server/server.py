@@ -87,19 +87,19 @@ GOOGLE_MAVEN_GROUPS = (
 )
 
 # Qualifier boundary after the token: a digit, "-", ".", "+", or end.
-# The boundary keeps a longer word stable: "1.0.0-devtools" is not "dev",
+# The boundary keeps a longer word unclassified: "1.0.0-devtools" is not "dev",
 # and "1.0.0-prerelease" is not "pre" (#70).
 _PRERELEASE_BOUNDARY = r"(?=\d|[-.+]|$)"
 STABILITY_PATTERNS = [
     (re.compile(r'[-.]?SNAPSHOT$', re.IGNORECASE), "snapshot"),
     (re.compile(r'[-.](?:dev|nightly)' + _PRERELEASE_BOUNDARY, re.IGNORECASE), "snapshot"),
-    (re.compile(r'[-.](?:alpha|a(?=\d|[-.]|$))[-.]?\d*', re.IGNORECASE), "alpha"),
+    (re.compile(r'[-.](?:alpha|a)' + _PRERELEASE_BOUNDARY, re.IGNORECASE), "alpha"),
     (re.compile(
         r'[-.](?:eap|ea|preview|pre)' + _PRERELEASE_BOUNDARY, re.IGNORECASE,
     ), "alpha"),
-    (re.compile(r'[-.](?:beta|b(?=\d|[-.]|$))[-.]?\d*', re.IGNORECASE), "beta"),
-    (re.compile(r'[-.](?:M|milestone)[-.]?\d*', re.IGNORECASE), "milestone"),
-    (re.compile(r'[-.](?:RC|CR)[-.]?\d*', re.IGNORECASE), "rc"),
+    (re.compile(r'[-.](?:beta|b)' + _PRERELEASE_BOUNDARY, re.IGNORECASE), "beta"),
+    (re.compile(r'[-.](?:M|milestone)' + _PRERELEASE_BOUNDARY, re.IGNORECASE), "milestone"),
+    (re.compile(r'[-.](?:RC|CR)' + _PRERELEASE_BOUNDARY, re.IGNORECASE), "rc"),
 ]
 
 PRERELEASE_WEIGHT = {"snapshot": 0, "alpha": 1, "beta": 2, "milestone": 3, "rc": 4, "stable": 5}
@@ -16097,19 +16097,44 @@ def flatten_scan_result(scan: Dict) -> Dict:
 def handle_get_latest_version(args: Dict) -> Any:
     group_id = args["groupId"]
     artifact_id = args["artifactId"]
+    line = args.get("line", "release")
+    include_pre = args.get("includePrereleases", False)
+    if "stabilityFilter" in args:
+        raise ValueError("stabilityFilter was removed. Use line and includePrereleases.")
+    if not isinstance(line, str) or not line.strip():
+        raise ValueError("line must be a non-empty string")
+    if not isinstance(include_pre, bool):
+        raise ValueError("includePrereleases must be a boolean")
+    line = line.strip().lower()
     ctx = build_resolution_context(args)
     metadata = fetch_metadata(group_id, artifact_id, ctx)
-    selected = find_bare_stable(metadata["versions"])
+    # Group once per lookup. Only the selected row needs a relocation probe.
+    latest_by_line: Dict[str, str] = {}
+    for version in metadata["versions"]:
+        if _is_datestamp(version):
+            continue
+        kind = classify_version(version)
+        if kind not in (None, "stable") and not include_pre:
+            continue
+        key = version_line(version)
+        latest_by_line[key] = _prefer_bare(latest_by_line.get(key), version)
+    selected = latest_by_line.get(line)
     result: Dict[str, Any] = {
         "groupId": group_id,
         "artifactId": artifact_id,
+        "line": line,
+        "availableLines": [
+            {"line": key, "version": latest_by_line[key]} for key in sorted(latest_by_line)
+        ],
         "allVersionsCount": len(metadata["versions"]),
     }
     if not selected:
         _attach_version_provenance(result, metadata, None)
         return result
     result["latestVersion"] = selected
-    result["stability"] = "stable"
+    stability = classify_version(selected)
+    if stability is not None:
+        result["stability"] = stability
     _attach_version_provenance(result, metadata, selected)
     # #284: the latest version of a relocated artifact is typically the
     # relocation stub itself (Maven relocation POMs stop receiving further
@@ -17729,13 +17754,15 @@ _CANDIDATE_SCHEMA: Dict[str, Any] = {
 TOOLS = [
     {
         "name": "get_latest_version",
-        "description": "Get the newest bare stable version of a Maven artifact. A preview, nightly, or unknown qualifier is not that version. When no bare stable exists, latestVersion is absent.",
+        "description": "Get the newest eligible version on one line (default: stable release). availableLines lists eligible versions by line. An unavailable line omits latestVersion.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
             "properties": {
                 "groupId": {"type": "string", "description": "Maven group ID"},
                 "artifactId": {"type": "string", "description": "Maven artifact ID"},
+                "line": {"type": "string", "minLength": 1, "default": "release", "description": "Select a line from availableLines, e.g. release, jre or android."},
+                "includePrereleases": {"type": "boolean", "default": False, "description": "Include known prereleases on the release line."},
                 "projectPath": {"type": "string", "description": "Project root used to resolve declared repositories. Defaults to the current working directory."},
             },
             "required": ["groupId", "artifactId"],
@@ -17746,14 +17773,23 @@ TOOLS = [
                 "groupId": {"type": "string"},
                 "artifactId": {"type": "string"},
                 "latestVersion": {"type": "string"},
-                "stability": {"type": "string", "enum": ["stable"]},
+                "stability": {"type": "string", "enum": list(PRERELEASE_WEIGHT)},
+                "line": {"type": "string"},
+                "availableLines": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {"line": {"type": "string"}, "version": {"type": "string"}},
+                        "required": ["line", "version"],
+                    },
+                },
                 "allVersionsCount": {"type": "integer"},
                 "resolvedFrom": _RESOLVED_FROM_SCHEMA,
                 "repositoryErrors": {"type": "array", "items": _REPOSITORY_ERROR_SCHEMA},
                 "warnings": _WARNINGS_SCHEMA,
                 "relocatedTo": _GAV_SCHEMA,
             },
-            "required": ["groupId", "artifactId", "allVersionsCount"],
+            "required": ["groupId", "artifactId", "allVersionsCount", "line", "availableLines"],
         },
         "annotations": {"readOnlyHint": True, "openWorldHint": True},
     },

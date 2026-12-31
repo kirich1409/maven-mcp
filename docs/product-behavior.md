@@ -36,7 +36,7 @@ The skill produces one record for each dependency in the project, or for the one
 | Source | Fact the tool returns |
 | --- | --- |
 | Project | The pin, where it is written, the version the build selected, declared repositories, and toolchain pins for AGP, Kotlin, Gradle, Spring Boot, and JDK. |
-| Metadata | `candidates` when there is a pin. One newest bare stable when there is no pin. Each repository's `latest` and `release` tags, unchanged by a local sort. |
+| Metadata | `candidates` when there is a pin. One newest bare stable by default when there is no pin. Each repository's `latest` and `release` tags, unchanged by a local sort. |
 | POM of the pin | `relocatedTo`, licenses, `<scm>`, managed versions, and the dependency graph. For a plugin marker, the implementation coordinate from its dependency. |
 | The version being named | The same POM facts, advisories for that version, and the changelog text between the pin and that version. |
 
@@ -142,7 +142,7 @@ A datestamp version, such as `20030203.000550`, is not a candidate when a normal
 
 ## Candidates
 
-`compare_dependency_versions` and the update section of `audit_project_dependencies` return `candidates`. No candidate is marked recommended. `get_latest_version` returns one newest bare stable and does not return `candidates`. When no bare stable exists, that version is absent. A preview, EAP, dev, or nightly build is not that version.
+`compare_dependency_versions` and the update section of `audit_project_dependencies` return `candidates`. No candidate is marked recommended. The default `get_latest_version` lookup selects the newest bare stable on `release`. Explicit `line` selects a published variant such as `jre`. Only `includePrereleases: true` admits known prereleases. Return `availableLines` under the same policy and omit `latestVersion` when the selected line has no match. See the [tool contract](tool-contract.md#get_latest_version).
 
 Given a current version, `candidates` contains:
 
@@ -160,7 +160,7 @@ Patch history inside one minor is not included. A bare stable sorts above a prer
 
 The skill names a version, and the model does not override it, only when all three hold: `currentLine` is `release`, the set contains one newer bare stable, and that stable has the same major.minor as the pin. A preview pin is on the `release` line, so `1.3.0-preview.2` with only `1.3.6` newer is named `1.3.6`.
 
-When the caller has no pin, `get_latest_version` is the tool. Its one bare stable is the version the skill names, and the skill does not ask. A project pin uses `compare_dependency_versions`.
+When the caller has no pin, `get_latest_version` is the tool. The skill names the match on the requested line. If there is no match, show available lines and ask before switching. A project pin uses `compare_dependency_versions`.
 
 ## Judgment
 

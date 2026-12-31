@@ -27,14 +27,17 @@ The user provides `groupId:artifactId`, for example:
    - `groupId`, `artifactId`
    - optional `projectPath` when the user is inside a project (uses declared repos)
 
-   The tool returns one newest bare stable. A preview, nightly, or unknown qualifier is not that version. When no bare stable exists, `latestVersion` and `stability` are absent and `allVersionsCount` is still set. That is not an error.
+   - optional `line` when the user requests a variant such as `jre` or `android`
+   - `includePrereleases: true` only if the user explicitly allows prereleases
+
+   By default report the newest bare stable. If `latestVersion` is absent, show `availableLines` and ask before switching lines. If empty, report no eligible match. Never label an unclassified variant stable. A request for prereleases includes stable releases too.
 
 3. Present the tool result:
    - `latestVersion` and `stability` when present
    - `allVersionsCount` when useful
-   - `resolvedFrom` (which repo listed that bare stable; note `viaPublicFallback` if true)
+   - `resolvedFrom` (which repo listed the selected version; note `viaPublicFallback` if true)
    - `repositoryErrors` and `warnings` when present
-   - `relocatedTo` when present — call `get_latest_version` again for that coordinate. The version to use is the new coordinate's bare stable. Do not propose adding the old coordinate.
+   - `relocatedTo` when present — call `get_latest_version` again for that coordinate with the same options. Do not propose adding the old coordinate.
 
    Example:
 
@@ -56,5 +59,5 @@ The user provides `groupId:artifactId`, for example:
 If `get_latest_version` cannot be called, fetch `maven-metadata.xml` from public repos
 (Maven Central → Google Maven for Android/Google groups → Gradle Plugin Portal for
 `.gradle.plugin` markers), parse `<version>` / `<latest>` / `<release>`, and pick the
-highest stable version. Note that this path **skips project-declared private repos** and
+highest stable version for a default lookup. For explicit variants or prereleases report the unavailable lookup instead of silently switching policy. Note that this path **skips project-declared private repos** and
 relocation detection — say so when reporting.

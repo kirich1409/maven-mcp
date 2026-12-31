@@ -14,11 +14,11 @@ A missing field was not computed. `capabilityUnavailable`, `partial: true`, and 
 
 ### `get_latest_version`
 
-Goal: the latest bare stable of one coordinate. No current version is accepted.
+Look up one coordinate without a current pin. Optional `line` defaults to `release`. Optional boolean `includePrereleases` defaults to false. The default selects the newest bare stable or equivalent release alias. Opting in includes known prereleases in version order on the release line. Datestamps are excluded.
 
-Returns `groupId`, `artifactId`, `latestVersion`, `stability` (`stable`), and `allVersionsCount`. `latestVersion` is the newest bare stable. A preview, EAP, dev, or nightly build is not that version. When no bare stable exists, `latestVersion` is absent and `stability` is absent. The model does not treat a prerelease as the latest.
+The response includes `groupId`, `artifactId`, normalized `line`, `allVersionsCount` before filtering and `availableLines`. This array lists one newest eligible `{line, version}` per line in alphabetical line order under the same prerelease policy. Use the returned names for selection. Only a match on the requested line sets `latestVersion`. Only known classes set `stability`. Missing lines never fall back to another line. Repository provenance and relocation refer to the selected version.
 
-`stabilityFilter` is not an input. The tool does not return `candidates`.
+The tool rejects `stabilityFilter` and does not return `candidates`.
 
 ### `check_multiple_dependencies`
 

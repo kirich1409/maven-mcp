@@ -76,6 +76,43 @@ def _patch_urlopen(responses):
 class TestGetLatestVersion(unittest.TestCase):
     """mirrors src/tools/__tests__/get-latest-version.test.ts"""
 
+    def _latest(self, versions, **options):
+        with _patch_urlopen([(200, _meta(versions))]):
+            return server.handle_get_latest_version({
+                "groupId": "com.example", "artifactId": "lib", **options,
+            })
+
+    def test_line_selection_and_discovery(self):
+        versions = ["33.0-jre", "34.0-android", "32.0-jre"]
+        default = self._latest(versions)
+        self.assertNotIn("latestVersion", default)
+        self.assertEqual(default["availableLines"], [
+            {"line": "android", "version": "34.0-android"},
+            {"line": "jre", "version": "33.0-jre"},
+        ])
+        selected = self._latest(versions, line="JRE")
+        self.assertEqual(selected["latestVersion"], "33.0-jre")
+        self.assertEqual(selected["line"], "jre")
+        self.assertNotIn("stability", selected)
+        missing = self._latest(["1.0", "2.0-RC1"], line="android", includePrereleases=True)
+        self.assertNotIn("latestVersion", missing)
+        self.assertNotIn("resolvedFrom", missing)
+
+    def test_prereleases_are_opt_in_and_release_wins_same_core(self):
+        versions = ["1.0", "2.0-preview.1", "3.0-market", "20030203.000550"]
+        self.assertEqual(self._latest(versions)["latestVersion"], "1.0")
+        out = self._latest(versions, includePrereleases=True)
+        self.assertEqual(out["latestVersion"], "2.0-preview.1")
+        self.assertEqual(out["stability"], "alpha")
+        out = self._latest([*versions, "2.0.Final", "2.0"], includePrereleases=True)
+        self.assertEqual(out["latestVersion"], "2.0")
+
+    def test_invalid_or_retired_options(self):
+        for args in ({"line": " "}, {"line": 1}, {"includePrereleases": "false"},
+                     {"stabilityFilter": "ALL"}):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                self._latest([], **args)
+
     def test_returns_latest_stable(self):
         with _patch_urlopen([(200, _meta(["1.0.0", "2.0.0"]))]):
             out = server.handle_get_latest_version(
