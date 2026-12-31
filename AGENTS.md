@@ -98,6 +98,8 @@ Marketplace installs read `main` and do not wait for PyPI. The default branch st
 
 **Tool annotations.** Every entry in `TOOLS` carries `annotations`. `readOnlyHint: true` on all 22 (every tool queries; none mutates the user's project or any remote). `openWorldHint` is `true` on 21 of them (they reach an external repo/registry/API) and `false` only on `catalog_entry` (pure local TOML generate/validate, no network call anywhere in `generate_catalog_entry`/`validate_catalog`). `destructiveHint`/`idempotentHint` are deliberately omitted everywhere — both are documented as "meaningful only when `readOnlyHint == false`", which is never the case here.
 
+**Input validation.** Both transports use `_input_error` to validate the input schema subset in `TOOLS` before dispatch. Extend it and `tests/test_tools_schema.py` when adding constraints. Invalid input returns JSON-RPC `-32602` with the field path. Execution exceptions still set `result.isError`.
+
 **Structured output.** All 22 tools declare an `outputSchema` and get `structuredContent` on `tools/call` (wired once, generically, in `_handle_tools_call`: `structuredContent` is set to the exact same dict serialized into `content[0].text`, keyed off `TOOLS_WITH_OUTPUT_SCHEMA`, so the two can never drift). Shared sub-shapes (`_GAV_SCHEMA`, `_RESOLVED_FROM_SCHEMA`, `_VULN_ITEM_SCHEMA`, `_LICENSE_RESULT_SCHEMA`) live just above `TOOLS` in `server.py`. Deliberately NOT `additionalProperties: false` — unlike `inputSchema` (closed, so a client/LLM can't invent unsupported arguments), an output contract needs to stay free to grow additive fields later without that being a breaking change against a strict client. Schema properties are a subset of a real handler return; required keys are those present on the success path and still valid on the other modes (for example `catalog_entry` requires only `violations`, so validate and error results still match). `tests/test_output_schemas.py` carries a stdlib-only JSON-Schema-SUBSET validator (type/properties/required/items/enum) and round-trips a representative fixture per tool through the real dispatcher.
 
 **Batching removed.** The target protocol revision dropped JSON-RPC batching from the spec entirely (removed in `2025-06-18`, unchanged in `2025-11-25`); `_dispatch_batch` and the array-routing branch in `dispatch()` were removed to match — a top-level JSON array now falls through to `_dispatch_message`'s existing non-dict guard (#343) and gets a single `-32600 Invalid Request`, same as any other non-object line. Single-request and notification handling are unaffected.
@@ -304,7 +306,7 @@ A write-time **anti-slopsquatting** primitive: batch existence check plus a fuzz
 
 **Params:**
 
-- `dependencies: [{groupId, artifactId, version?}]` — required; capped at **100 items, ENFORCED in the handler** before any network I/O (an MCP `inputSchema` `maxItems` is advisory client metadata the server never validates, so the bound on outbound fan-out — each dep is an up-to-N-repo probe plus a search — lives in code; an over-long batch is truncated).
+- `dependencies: [{groupId, artifactId, version?}]` is required. The dispatcher rejects more than 100 items. The handler also caps direct Python calls before network I/O.
 - `suggestLimit` — default `3`, clamped to `[0, 10]`.
 - `projectPath` — optional; project-aware repository resolution (see *Repository resolution*).
 

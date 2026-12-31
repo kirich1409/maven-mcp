@@ -2,6 +2,10 @@
 
 Refresh cached tool schemas and update client parsers and skills together. There is no compatibility switch. The MCP protocol version does not select the old tool contract.
 
+## Calling tools
+
+Refresh `tools/list` before sending requests. Both transports now reject malformed nested items, extra fields and out-of-range values before dispatch. For example, sending 101 dependencies to `get_dependency_vulnerabilities` returns `-32602`. Split the batch into 100 and 1, keeping input order. See [Calling a tool](tool-contract.md#calling-a-tool) for the error format.
+
 ## Latest version
 
 Remove `stabilityFilter`. The default selects the newest stable release. To include known prereleases in the ordering, pass `"includePrereleases": true`. This can select a newer preview even if an older stable exists. To prefer stable and allow a prerelease only as a fallback, retry with that flag only after a successful lookup without a stable match.

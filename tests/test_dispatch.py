@@ -416,6 +416,94 @@ class McpProtocolTest(unittest.TestCase):
         self.assertEqual(json.loads(out[2]["result"]["content"][0]["text"]), {"ping": "pong"})
 
 
+class ToolInputValidationTest(unittest.TestCase):
+    def test_invalid_inputs_report_the_offending_path_before_dispatch(self):
+        ga = {"groupId": "g", "artifactId": "a"}
+        gav = {**ga, "version": "1"}
+        cases = [
+            ("scan_project_dependencies", None, "arguments"),
+            ("scan_project_dependencies", [], "arguments"),
+            ("get_latest_version", {**ga, "line": ""}, "line"),
+            ("get_latest_version", {**ga, "includePrereleases": 1}, "includePrereleases"),
+            ("get_latest_version", {**ga, "stabilityFilter": "ALL"}, "stabilityFilter"),
+            ("get_latest_version", {**ga, "groupId": None}, "groupId"),
+            ("check_multiple_dependencies", {"dependencies": gav}, "dependencies"),
+            ("check_multiple_dependencies", {"dependencies": [gav]}, "dependencies[0].version"),
+            ("get_dependency_license", {"dependencies": [ga, None]}, "dependencies[1]"),
+            ("get_dependency_vulnerabilities", {"dependencies": [gav] * 3 + [ga]}, "dependencies[3].version"),
+            ("get_dependency_vulnerabilities", {"dependencies": [gav] * 3 + [{**ga, "version": 4}]},
+             "dependencies[3].version"),
+            ("get_dependency_vulnerabilities", {"dependencies": [gav] * 101}, "dependencies"),
+            ("get_eol_status", {"jdk": {"version": "17"}}, "jdk.vendor"),
+            ("check_version_compatibility", {"android": {"jdk": True}}, "android.jdk"),
+            ("check_version_compatibility", {"android": {"java": 21}}, "android.java"),
+            ("compare_upgrade_closure", {"upgrades": [], "disallow": ["MIT", 42]}, "disallow[1]"),
+            ("catalog_entry", {"mode": "write"}, "mode"),
+            ("verify_coordinates", {"dependencies": [], "suggestLimit": -1}, "suggestLimit"),
+            ("verify_coordinates", {"dependencies": [], "suggestLimit": 11}, "suggestLimit"),
+            ("search_artifacts", {"query": "q", "limit": True}, "limit"),
+            ("search_artifacts", {"query": "q", "limit": 1.5}, "limit"),
+            ("search_artifacts", {"query": "q", "limit": 0}, "limit"),
+            ("search_artifacts", {"query": "q", "limit": 101}, "limit"),
+        ]
+        for name, args, path in cases:
+            with self.subTest(name=name, path=path):
+                handler = unittest.mock.Mock()
+                with unittest.mock.patch.dict(server.TOOL_HANDLERS, {name: handler}):
+                    response, = _run_main([json.dumps({
+                        "jsonrpc": "2.0", "id": 61, "method": "tools/call",
+                        "params": {"name": name, "arguments": args},
+                    })])
+                handler.assert_not_called()
+                self.assertEqual(response["id"], 61)
+                self.assertNotIn("result", response)
+                self.assertEqual(response["error"]["code"], -32602)
+                self.assertIn(path, response["error"]["message"])
+
+    def test_integral_json_number_is_checked_as_an_integer(self):
+        response, = _run_main([json.dumps({
+            "jsonrpc": "2.0", "id": 63, "method": "tools/call",
+            "params": {
+                "name": "check_version_compatibility",
+                "arguments": {"android": {"agp": "8.7.2", "jdk": 11.0}},
+            },
+        })])
+        conflicts = response["result"]["structuredContent"]["conflicts"]
+        self.assertIn("agp_jdk", {item["kind"] for item in conflicts})
+
+    def test_malformed_name_or_params_cannot_break_the_stdio_loop(self):
+        params = [None, [], False, {}, {"name": []}, {"name": {}}, {"name": ""}]
+        lines = [json.dumps({"id": i, "method": "tools/call", "params": p})
+                 for i, p in enumerate(params)]
+        replies = _run_main([*lines, json.dumps(_ping(99))])
+        self.assertEqual(len(replies), len(params) + 1)
+        for i, reply in enumerate(replies[:-1]):
+            self.assertEqual(reply["error"]["code"], -32602)
+            self.assertIn("params" if i < 3 else "name", reply["error"]["message"])
+        self.assertEqual(replies[-1]["result"], {})
+
+    def test_omitted_optional_fields_and_inclusive_bounds_reach_the_handler(self):
+        ga = {"groupId": "g", "artifactId": "a"}
+        for name, args in [
+            ("scan_project_dependencies", {}),
+            ("get_dependency_license", {"dependencies": [ga] * 100}),
+            ("check_version_compatibility", {"android": {"jdk": 17.0}}),
+            ("verify_coordinates", {"dependencies": [ga], "suggestLimit": 0}),
+            ("verify_coordinates", {"dependencies": [ga], "suggestLimit": 10}),
+            ("search_artifacts", {"query": "q", "limit": 1, "repositoryType": "auto"}),
+            ("search_artifacts", {"query": "q", "limit": 100}),
+        ]:
+            with self.subTest(name=name):
+                handler = unittest.mock.Mock(return_value={})
+                with unittest.mock.patch.dict(server.TOOL_HANDLERS, {name: handler}):
+                    response, = _run_main([json.dumps({
+                        "jsonrpc": "2.0", "id": 62, "method": "tools/call",
+                        "params": {"name": name, "arguments": args},
+                    })])
+                self.assertNotIn("error", response)
+                handler.assert_called_once_with(args)
+
+
 class ToolExecutionErrorTest(unittest.TestCase):
     """A tool handler's own failures are MCP tool-execution errors (#397).
 
