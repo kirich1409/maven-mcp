@@ -6,6 +6,12 @@ The tool fetches and parses. It does not choose a pin, call a model, classify ch
 
 The words MUST, MUST NOT, SHOULD, and MAY are normative. A missing field was not computed. It does not mean the value equals some other field.
 
+## Calling a tool
+
+The server validates `tools/call` arguments against the input schema from `tools/list` over both stdio and HTTP. Omit unused optional fields. Sending `null`, an undeclared field, a wrong type, an unsupported enum value or an out-of-bounds limit fails before the tool runs. Split batches at the advertised `maxItems`.
+
+An invalid call returns JSON-RPC error `-32602`. The message names the first failing field, such as `dependencies[3].version` for the fourth dependency. An unknown tool returns `-32601`. A failure inside a handler returns `result.isError: true` and a message in `result.content`.
+
 ## Reading a result
 
 A missing field was not computed. `capabilityUnavailable`, `partial: true`, and `existenceStatus: unknown` mean the check stopped short. The model does not treat that result as clean, and does not treat an empty list beside those fields as "nothing found". `repositoryErrors` and `warnings`, when present, stay in the report. `resolvedFrom.viaPublicFallback: true` means the selected listing came from a public fallback.

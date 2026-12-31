@@ -53,22 +53,33 @@ class ToolsSchemaTest(unittest.TestCase):
                         f"{tool['name']} required {req!r} not in properties",
                     )
 
+    def test_input_constraints_are_supported_by_the_dispatcher(self):
+        # Extend _input_error in tandem with new constraint keywords.
+        def check(schema):
+            self.assertIn(schema["type"], {"object", "array", "string", "integer", "boolean"})
+            self.assertFalse(set(schema) - {
+                "type", "description", "default", "properties", "required",
+                "additionalProperties", "items", "maxItems", "enum",
+                "minLength", "minimum", "maximum",
+            })
+            if "enum" in schema:
+                self.assertEqual(schema["type"], "string")
+            for child in schema.get("properties", {}).values():
+                check(child)
+            if "items" in schema:
+                check(schema["items"])
+
+        for name, schema in server.TOOL_SCHEMAS.items():
+            with self.subTest(tool=name):
+                check(schema)
+
     def test_handlers_are_callable(self):
         for name, handler in server.TOOL_HANDLERS.items():
             with self.subTest(tool=name):
                 self.assertTrue(callable(handler), f"{name} handler is not callable")
 
     def _assert_object_schemas_closed(self, schema, path):
-        """Recursively assert every ``type: object`` node sets additionalProperties: False.
-
-        The server does not itself run a JSON Schema validator against
-        inputSchema (stdlib-only, no jsonschema dependency) — `maxItems` and
-        friends are advisory client-side metadata (see server.py's own
-        comments on this). additionalProperties: False is the one piece of
-        schema tightening a spec-compliant MCP client (or a well-behaved LLM)
-        DOES enforce client-side, so pinning it here is the correctness gate
-        (#399), not runtime validation.
-        """
+        """Pin the closed objects used for validation on both transports."""
         if not isinstance(schema, dict):
             return
         if schema.get("type") == "object":

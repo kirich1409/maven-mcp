@@ -107,17 +107,13 @@ def _assert_schema_properties_subset(instance, schema, path="$"):
 
 
 def _minimal_valid_arguments(tool_name):
-    """Placeholder ``arguments`` satisfying ``tool_name``'s own top-level
-    ``inputSchema.required`` -- just enough for _handle_tools_call's
-    required-argument pre-check (against TOOL_SCHEMAS) to pass, so a
-    round-trip test actually reaches the (fake) handler instead of getting a
-    -32602 Invalid params first. Every required field across the 14
-    outputSchema tools is either a plain string (groupId/artifactId/version)
-    or "dependencies" (an array) -- this does not need to be exhaustive
-    beyond that.
-    """
-    required = (server.TOOL_SCHEMAS.get(tool_name) or {}).get("required") or []
-    return {name: ([] if name == "dependencies" else "placeholder") for name in required}
+    """Satisfy the real dispatcher before the fixture handler takes over."""
+    schema = server.TOOL_SCHEMAS[tool_name]
+    args = {}
+    for key in schema.get("required", []):
+        field = schema["properties"][key]
+        args[key] = [] if field["type"] == "array" else field.get("enum", ["placeholder"])[0]
+    return args
 
 
 class SelfTestValidator(unittest.TestCase):

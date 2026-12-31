@@ -124,8 +124,7 @@ OSV_QUERYBATCH_MAX = 1000
 # per query_osv_batch call (unique IDs, first-seen order); excess stay bare.
 MAX_OSV_VULN_HYDRATIONS = 100
 SEARCH_API = "https://search.maven.org/solrsearch/select"
-# search_artifacts limit: coerced to int and clamped in the handler before the
-# Solr URL is built (MCP schema bounds are advisory client metadata only).
+# Also clamp search limits when the handler is called directly.
 SEARCH_LIMIT_DEFAULT = 10
 SEARCH_LIMIT_MAX = 100
 # get_dependency_vulnerabilities dependency-list cap — same bound and rationale
@@ -8815,7 +8814,10 @@ def check_android_kotlin_compatibility(android: Dict, matrices: Dict) -> Tuple[L
     jdk: Optional[int] = None
     if jdk_raw is not None and jdk_raw != "":
         try:
-            jdk = int(str(jdk_raw).strip())
+            if isinstance(jdk_raw, float) and jdk_raw.is_integer():
+                jdk = int(jdk_raw)
+            else:
+                jdk = int(str(jdk_raw).strip())
         except (TypeError, ValueError):
             notes.append(f"android.jdk={jdk_raw!r} is not an integer; JDK check skipped.")
 
@@ -16345,11 +16347,7 @@ def handle_scan_project_dependencies(args: Dict) -> Any:
 
 def handle_get_dependency_vulnerabilities(args: Dict) -> Any:
     original_deps = args["dependencies"]
-    # Caps are ENFORCED here, before any network I/O — an MCP inputSchema's
-    # maxItems is advisory client metadata the server never validates, so the
-    # bound on outbound fan-out (each dep -> OSV query, plus optional marker
-    # POM fetch) lives in code. Truncate an over-long batch (same pattern as
-    # verify_coordinates).
+    # Keep direct callers within the same network fan-out cap as tools/call.
     if len(original_deps) > MAX_VULN_DEPENDENCIES:
         original_deps = original_deps[:MAX_VULN_DEPENDENCIES]
     # Only build a ResolutionContext (filesystem read of the project's build
@@ -16592,8 +16590,7 @@ def handle_get_dependency_health(args: Dict) -> Any:
 
 def handle_search_artifacts(args: Dict) -> Any:
     query = args["query"]
-    # Coerce + clamp before any search URL is built — schema bounds are advisory
-    # only (same reasoning as verify_coordinates' suggestLimit clamp).
+    # Bound direct calls too, before constructing the search URL.
     try:
         limit = int(args.get("limit", SEARCH_LIMIT_DEFAULT))
     except (TypeError, ValueError):
@@ -16610,7 +16607,7 @@ def handle_search_artifacts(args: Dict) -> Any:
 def handle_get_dependency_license(args: Dict) -> Any:
     """Batch license intelligence for Maven dependencies (#300)."""
     deps = list(args.get("dependencies") or [])
-    # Cap enforced in-handler before any network I/O (schema maxItems is advisory).
+    # Bound direct calls before any network I/O.
     if len(deps) > MAX_LICENSE_DEPENDENCIES:
         deps = deps[:MAX_LICENSE_DEPENDENCIES]
     ctx = build_resolution_context(args)
@@ -17567,10 +17564,7 @@ def handle_verify_coordinates(args: Dict) -> Any:
     unknown) plus did-you-mean suggestions for absent ones. Output never asserts
     "safe" — a published typosquat reports exists and is not flagged (#322)."""
     dependencies = args.get("dependencies") or []
-    # Caps are ENFORCED here, before any network I/O — an MCP inputSchema's
-    # maxItems/maximum is advisory client metadata the server never validates, so
-    # the bound on outbound fan-out (each dep -> up-to-N-repo probe + a search)
-    # lives in code. Truncate an over-long batch; clamp suggestLimit.
+    # Bound direct callers too. MCP clients get a validation error above the cap.
     if len(dependencies) > 100:
         dependencies = dependencies[:100]
     try:
@@ -17751,7 +17745,7 @@ _CANDIDATE_SCHEMA: Dict[str, Any] = {
 }
 
 
-TOOLS = [
+TOOLS: List[Dict[str, Any]] = [
     {
         "name": "get_latest_version",
         "description": "Get the newest eligible version on one line (default: stable release). availableLines lists eligible versions by line. An unavailable line omits latestVersion.",
@@ -18517,7 +18511,7 @@ TOOLS = [
             "additionalProperties": False,
             "properties": {
                 "query": {"type": "string", "description": "Search query (keyword, or groupId:artifactId for coordinate search)"},
-                "limit": {"type": "integer", "default": 10, "minimum": 1, "maximum": 100, "description": "Maximum number of results. Default 10, clamped to [1, 100]."},
+                "limit": {"type": "integer", "default": 10, "minimum": 1, "maximum": 100, "description": "Maximum number of results. Default 10. Accepts 1 to 100."},
                 "repositoryType": {
                     "type": "string",
                     "enum": ["auto", "nexus", "artifactory", "central"],
@@ -18698,7 +18692,7 @@ TOOLS = [
                         "required": ["groupId", "artifactId"],
                     },
                 },
-                "suggestLimit": {"type": "integer", "default": 3, "maximum": 10, "description": "Maximum did-you-mean suggestions per absent coordinate. Default 3, capped at 10."},
+                "suggestLimit": {"type": "integer", "default": 3, "minimum": 0, "maximum": 10, "description": "Maximum did-you-mean suggestions per absent coordinate. Default 3, capped at 10."},
                 "projectPath": {"type": "string", "description": "Project root used to resolve declared repositories. Defaults to the current working directory."},
             },
             "required": ["dependencies"],
@@ -19058,9 +19052,7 @@ TOOL_HANDLERS = {
     "get_aar_sdk_requirements": handle_get_aar_sdk_requirements,
 }
 
-# Name -> inputSchema, for the dispatcher's own required-argument pre-check
-# (see _handle_tools_call) — built once from TOOLS rather than re-scanning
-# the list per call.
+# Validate against the same schemas we publish through tools/list.
 TOOL_SCHEMAS = {t["name"]: t["inputSchema"] for t in TOOLS}
 
 # Tool names that declared an outputSchema (#398) — derived from TOOLS so the
@@ -19108,8 +19100,72 @@ def _handle_tools_list(msg_id: Any, params: Dict) -> Dict:
     }
 
 
+def _input_error(value: Any, schema: Dict, path: str = "") -> Optional[str]:
+    """Return the first violation of the JSON Schema subset used by TOOLS.
+
+    Recursion follows the trusted schema. Unknown fields and mismatched types
+    stop here, without traversing arbitrary client data or echoing its values.
+    """
+    kind = schema["type"]
+    field = path or "arguments"
+    if kind == "object":
+        if not isinstance(value, dict):
+            return f"{field} must be an object"
+        prefix = path + "." if path else ""
+        properties = schema["properties"]
+        for key in schema.get("required", ()):
+            if key not in value:
+                return f"missing required field {prefix}{key}"
+        for key, child in value.items():
+            if key not in properties:
+                if schema.get("additionalProperties") is False:
+                    return f"unexpected field {prefix}{key}"
+                continue
+            error = _input_error(child, properties[key], prefix + key)
+            if error:
+                return error
+    elif kind == "array":
+        if not isinstance(value, list):
+            return f"{field} must be an array"
+        if "maxItems" in schema and len(value) > schema["maxItems"]:
+            return f"{field} must have at most {schema['maxItems']} items"
+        for index, item in enumerate(value):
+            error = _input_error(item, schema["items"], f"{path}[{index}]")
+            if error:
+                return error
+    elif kind == "string":
+        if not isinstance(value, str):
+            return f"{field} must be a string"
+        if len(value) < schema.get("minLength", 0):
+            return f"{field} is too short (minimum length {schema['minLength']})"
+    elif kind == "boolean":
+        if not isinstance(value, bool):
+            return f"{field} must be a boolean"
+    elif kind == "integer":
+        # JSON Schema treats 1.0 as integral. Python also treats True as 1.
+        if not (type(value) is int or (isinstance(value, float) and value.is_integer())):
+            return f"{field} must be an integer"
+        if "minimum" in schema and value < schema["minimum"]:
+            return f"{field} must be at least {schema['minimum']}"
+        if "maximum" in schema and value > schema["maximum"]:
+            return f"{field} must be at most {schema['maximum']}"
+    if "enum" in schema and value not in schema["enum"]:
+        return f"{field} must be one of {', '.join(schema['enum'])}"
+    return None
+
+
+def _invalid_params(msg_id: Any, reason: str) -> Dict:
+    return {
+        "jsonrpc": "2.0",
+        "id": msg_id,
+        "error": {"code": -32602, "message": f"Invalid params: {reason}"},
+    }
+
+
 def _handle_tools_call(msg_id: Any, params: Dict) -> Dict:
-    tool_name = params.get("name", "")
+    tool_name = params.get("name")
+    if not isinstance(tool_name, str) or not tool_name:
+        return _invalid_params(msg_id, "name must be a non-empty string")
     arguments = params.get("arguments", {})
     handler = TOOL_HANDLERS.get(tool_name)
     if not handler:
@@ -19118,30 +19174,11 @@ def _handle_tools_call(msg_id: Any, params: Dict) -> Dict:
             "id": msg_id,
             "error": {"code": -32601, "message": f"Unknown tool: {tool_name}"},
         }
-    # Validate required top-level arguments BEFORE calling the handler, using
-    # the tool's OWN inputSchema.required — a missing/malformed client argument
-    # (Invalid params, #397) must be detected here, not inferred from catching
-    # KeyError around the handler call: a handler can just as well raise a
-    # KeyError from an INTERNAL lookup with nothing to do with `arguments`
-    # (e.g. handle_get_dependency_health's metadata["versions"],
-    # check_android_kotlin_compatibility's agp_entry["minGradle"]) — catching
-    # KeyError there mislabels an internal bug as a client mistake and hides
-    # it from the isError:true self-correction path below (code review
-    # follow-up on #397).
-    required = (TOOL_SCHEMAS.get(tool_name) or {}).get("required") or []
-    if isinstance(arguments, dict):
-        missing = [name for name in required if name not in arguments]
-    else:
-        missing = list(required)
-    if missing:
-        return {
-            "jsonrpc": "2.0",
-            "id": msg_id,
-            "error": {
-                "code": -32602,
-                "message": f"Invalid params: missing required field {missing[0]!r}",
-            },
-        }
+    # Validate before dispatch. A KeyError raised inside the handler is still
+    # a tool execution error, even if its key happens to be an argument name.
+    error = _input_error(arguments, TOOL_SCHEMAS[tool_name])
+    if error:
+        return _invalid_params(msg_id, error)
     try:
         result = handler(arguments)
     except Exception as e:
@@ -19199,18 +19236,14 @@ def _dispatch_message(msg: Any) -> Optional[Dict]:
 
     method = msg.get("method", "")
     msg_id = msg.get("id")  # None for notifications
-    params = msg.get("params") or {}
+    params = msg.get("params", {})
 
     # Notifications — no response
     if msg_id is None:
         return None
 
     if not isinstance(params, dict):
-        return {
-            "jsonrpc": "2.0",
-            "id": msg_id,
-            "error": {"code": -32602, "message": "Invalid params: expected an object"},
-        }
+        return _invalid_params(msg_id, "params must be an object")
 
     if method == "initialize":
         return _handle_initialize(msg_id, params)

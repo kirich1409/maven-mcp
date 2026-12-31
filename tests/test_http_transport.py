@@ -117,6 +117,29 @@ class StreamableHTTPTest(unittest.TestCase):
             {"results": [{"groupId": "g", "artifactId": "a"}]},
         )
 
+    def test_invalid_tool_input_and_execution_error_stay_distinct_over_http(self):
+        dep = {"groupId": "g", "artifactId": "a", "version": "1"}
+        name = "get_dependency_vulnerabilities"
+        handler = unittest.mock.Mock(side_effect=KeyError("internal"))
+        with unittest.mock.patch.dict(server.TOOL_HANDLERS, {name: handler}):
+            for version in (False, "1"):
+                args = {"dependencies": [dep] * 3 + [{**dep, "version": version}]}
+                status, body = _post(self.url, {
+                    "jsonrpc": "2.0", "id": 42, "method": "tools/call",
+                    "params": {"name": name, "arguments": args},
+                })
+                self.assertEqual(status, 200)
+                response = json.loads(body)
+                self.assertEqual(response["id"], 42)
+                if version is False:
+                    handler.assert_not_called()
+                    self.assertEqual(response["error"]["code"], -32602)
+                    self.assertIn("dependencies[3].version", response["error"]["message"])
+                else:
+                    handler.assert_called_once_with(args)
+                    self.assertTrue(response["result"]["isError"])
+                    self.assertNotIn("error", response)
+
     def test_notification_returns_202_empty_body(self):
         status, body = _post(
             self.url,
