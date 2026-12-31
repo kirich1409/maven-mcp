@@ -34,6 +34,7 @@ If `observedAt` is present, report the cached observation time. Use the row time
    - Keep Maven rows grouped by consuming module. For a managed dependency, show `currentVersion` and the POM or BOM identified by `managedBy`. Its version may differ in a sibling module.
    - Candidate table from `dependencies[]` (`currentVersion`, `currentLine`, `candidates`), grouped by
      `source.kind` like `/check-deps` does. Follow that skill's naming rule. The server does not choose a version. Vulnerability and license fields describe the pin.
+   - Keep `relocatedTo` on the pin whose POM supplied it. Follow the relocation procedure in `/latest-version`. Call `get_latest_version` separately with the same `projectPath`, `line` and `includePrereleases`. Stop on cycles and unavailable targets. Never recommend the old coordinate.
    - Show conflicting `published` tags per `repository`. Apply the naming rule to `candidates` only. Call out `repositoryErrors` and `warnings`. Empty candidates with a failed repository leave the update check incomplete.
    - Keep candidate `source.repository` and `source.alsoFoundIn` separate from the dependency’s build-file `source`. Mention `connectsThrough` if it differs. When `connectable: false`, keep the version visible and ask before any build edit. Never add a repository.
    - Vulnerabilities section for any entry with non-empty `vulnerabilities[]`, sorted by

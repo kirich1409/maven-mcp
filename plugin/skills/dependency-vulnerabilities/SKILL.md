@@ -52,6 +52,8 @@ scan.
 **Disclaimer (always mention once):** OSV does not cover shaded/uber JARs — a dependency
 bundled inside a fat JAR may carry CVEs this check will not surface.
 
+Report a marker's `relocatedTo` separately from findings on its implementation. Check the new pin independently before proposing a fix. Follow the relocation procedure in `/latest-version` for each target.
+
 ## Constraints and non-goals
 
 - Not for "are my project's dependencies vulnerable" with no specific coordinates in hand —

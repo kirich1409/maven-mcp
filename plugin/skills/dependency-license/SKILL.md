@@ -26,6 +26,8 @@ category, plain-English notes, and where the data came from.
    `source` (`pom` / `github` / `spdx-normalized`). Call out `unknown` or any
    copyleft/`proprietary` category explicitly — do not bury it in a table row.
 
+Report any `relocatedTo` beside the inspected license. Check the target's license separately before drawing conclusions about its terms. Follow the relocation procedure in `/latest-version` for each target.
+
 ## Constraints and non-goals
 
 - Not for checking the full transitive closure of a dependency against a project's license

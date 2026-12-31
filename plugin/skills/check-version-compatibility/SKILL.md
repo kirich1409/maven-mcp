@@ -34,6 +34,8 @@ migration need.
      "conflict".
    - Print any `notes[]` (coverage caveats) alongside the result, not as an afterthought.
 
+Report the exact POM named by `relocations[]`. A moved Spring Boot BOM needs a new check before using any replacement. Follow the relocation procedure in `/latest-version` for each target.
+
 ## Known limitations
 
 Coverage is intentionally bounded — AGP 7.0–9.2 lines, KGP 1.9.20–2.3.21 plus published 2.4.0–2.4.10 and 2.4.20–2.4.21 bands, no

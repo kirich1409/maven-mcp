@@ -71,8 +71,11 @@ to the newest candidate. Read the bodies. Name the version whose text mentions t
 including an alpha. No mention means the notes do not show the fix. Do not invent a
 version and do not replace that answer with the naming rule in `/check-deps`.
 
-When compare returns `relocatedTo`, call `get_latest_version` for the new coordinate
-before reading notes for that line. `use` is the new coordinate.
+When comparison or changelog lookup returns `relocatedTo`, keep the original
+notes with their coordinate. Follow the relocation procedure in `/latest-version`.
+Call `get_latest_version` for each target with the same `projectPath`, `line` and
+`includePrereleases`. Stop on cycles and unavailable targets. Do not propose
+adding the old coordinate or assume its notes cover the new package.
 
 ## Error handling
 

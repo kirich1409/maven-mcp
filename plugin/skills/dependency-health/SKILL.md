@@ -51,6 +51,8 @@ Present the tool fields as raw signals (do not invent an adopt/reject verdict):
 **No GitHub data:** state what Maven data was returned and link
 `https://search.maven.org/artifact/{groupId}/{artifactId}`.
 
+Report `relocatedTo` for the inspected version. A redirect inside `resolvedImplementation` belongs to the implementation and leaves the plugin marker unchanged. Follow the relocation procedure in `/latest-version` for each target.
+
 ## Important constraints
 
 - Do NOT issue an adopt/reject verdict — present raw signals only.

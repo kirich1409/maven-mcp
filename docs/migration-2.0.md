@@ -58,7 +58,7 @@ Read `compare_dependency_versions.results[]` and `audit_project_dependencies.dep
 {"currentVersion":"1.0.0","currentLine":"release","currentStability":"stable","candidates":[{"version":"1.0.1","line":"release","distance":"patch","stability":"stable"},{"version":"2.0.0","line":"release","distance":"major","stability":"stable"}]}
 ```
 
-No candidate is recommended by the server. Apply [the naming rule](product-behavior.md#naming-rule) before proposing a pin. Read the target coordinate separately when `relocatedTo` is present.
+No candidate is recommended by the server. Apply [the naming rule](product-behavior.md#naming-rule) before proposing a pin. When `relocatedTo` is present, look up the target separately with the same project, line and prerelease options. Stop on cycles and unavailable targets. The original observation stays on the old coordinate. Check nested rows and aggregate `relocations[]` for the exact source of each redirect. See [Maven relocation](tool-contract.md#maven-relocation).
 
 A successful lookup with nothing newer returns `{"candidates":[]}`. A failed lookup returns an error such as `{"error":"HTTP 503"}` and omits the array. Preserve partial results and warnings. Count rows with candidates for an upgradeable count. The audit summary keeps `total`, `upgradeable` and `vulnerable` and drops major, minor and patch totals. Never infer a unique upgrade type from the last candidate.
 

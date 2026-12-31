@@ -61,11 +61,11 @@ Keep unused aliases separate from resolved usages.
 
 **Partial lookup:** surface `repositoryErrors` and `warnings`. The available candidates cover only the repositories that answered. Show conflicting `published` tags by `repository` and never use `latest` or `release` to choose a pin. With a partial lookup, skip the all-up-to-date conclusion below.
 
-**Current:** no `error`, complete version coverage and empty `candidates`. That row is still up to date. Report any `incompleteChecks` and `capabilityUnavailable` separately, even for rows with candidates. `summary.disabledChecks` lists excluded checks. An unverified or disabled OSV lookup says nothing about advisory absence.
+**Current:** no `error` or `relocatedTo`, complete version coverage and empty `candidates`. That row is still up to date. Report any `incompleteChecks` and `capabilityUnavailable` separately, even for rows with candidates. `summary.disabledChecks` lists excluded checks. An unverified or disabled OSV lookup says nothing about advisory absence.
 
 Name one version only when `currentLine` is `release` and `candidates` contains exactly one newer bare stable (`stability` `stable`, `line` `release`, `distance` `patch`) and no other bare stable. Several newer minors, a higher major, a pin whose line is not `release`, or only a newer prerelease: do not name a version from this rule. For a version you might name, read `get_dependency_changes` from the pin to that version and `get_dependency_vulnerabilities` for that version. For AGP, the Kotlin Gradle plugin, Gradle, Spring Boot, or JDK also call `check_version_compatibility`. Missing notes, an unsettled break, or an advisory means ask. Clear ordinary notes and no advisory: you may name that version. Writing the file still waits.
 
-When `relocatedTo` is present, call `get_latest_version` again for that coordinate. `use` is the new coordinate. Candidates on this row stay the old coordinate's versions. Do not propose adding the old coordinate.
+When `relocatedTo` is present, keep the candidates with the old coordinate and skip the current and naming rules for that row. Follow the relocation procedure in `/latest-version`. Call `get_latest_version` separately for each target with the same `projectPath`, `line` and `includePrereleases`. Stop on a cycle or an unavailable target. Only a verified terminal target can supply `use`. Do not propose adding the old coordinate.
 
 For a proposed write, follow the evidence rules in `/dependency-changes`. Read `retrievalStatus`, `providerErrors` and `changes[]` for the precise pin-to-target range. Cite each breaking change's version and `releaseUrl`. Show a package migration and stop before writing it. Apply a concrete safe same-package caller edit together with the pin only after confirmation. Ask about ambiguous breaks, gaps or provider failures before editing. A wider web search requires the user's approval.
 
@@ -90,7 +90,7 @@ report both. Do not replace one with the other.
 
 A versionless row (no `currentVersion`, no lookup) has incomplete coverage. Report it separately without inventing an error or proposing an upgrade.
 
-**Terminal branch:** print "All dependencies up to date." only when the not-checked set is empty, the scan is complete, there are no incomplete checks, the upgrade list is empty, and there are no vulnerabilities in the requested checks. Then stop — do not continue to edit steps. Do not print that sentence while any not-checked row exists, even if `summary.upgradeable` is 0.
+**Terminal branch:** print "All dependencies up to date." only when the not-checked set is empty, the scan is complete, there are no relocations or incomplete checks, the upgrade list is empty, and there are no vulnerabilities in the requested checks. Then stop — do not continue to edit steps. Do not print that sentence while any not-checked row exists, even if `summary.upgradeable` is 0.
 
 **Vulnerabilities:** after upgrade tables, add a **Vulnerabilities** section for every entry
 with non-empty `vulnerabilities`. Use server fields (`id`, `severity`, `summary`,
