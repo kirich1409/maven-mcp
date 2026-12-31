@@ -45,6 +45,11 @@ Render a markdown table (one row per dependency × finding):
 | Source file | Artifact | Current | Severity | CVE/GHSA | Summary | Fixed in |
 |-------------|----------|---------|----------|----------|---------|----------|
 
+For a Gradle finding, show the selected version and the affected modules. Check
+`usages[].sources` in the audit or `sources` in a scan. If `sourceAmbiguous` is true,
+list the possible files or mark the source unknown. Never infer the editable pin
+from the first usage.
+
 Link advisories as `https://osv.dev/vulnerability/{id}`.
 
 **Summary line:**

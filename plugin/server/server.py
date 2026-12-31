@@ -8449,7 +8449,7 @@ def _detect_conflicts_from_gradle_scan(scan: Dict[str, Any]) -> Dict[str, Any]:
     # ga -> version -> {sources: [usage labels…]}
     ga_versions: Dict[Tuple[str, str], Dict[str, Dict[str, Any]]] = {}
     for dep in scan.get("dependencies") or []:
-        if dep.get("isPlatform"):
+        if dep.get("isPlatform") or dep.get("resolvedBy") == "provenance":
             continue
         gid, aid = dep.get("groupId"), dep.get("artifactId")
         ver = dep.get("version") or dep.get("effectiveVersion")
@@ -8457,6 +8457,8 @@ def _detect_conflicts_from_gradle_scan(scan: Dict[str, Any]) -> Dict[str, Any]:
             continue
         usages = dep.get("usages") or [{"module": None, "configuration": ""}]
         for usage in usages:
+            if usage.get("isPlatform"):
+                continue
             module = usage.get("module")
             config = usage.get("configuration", "")
             label = f"{module}:{config}" if module else (config or "gradle-resolved")
@@ -13239,6 +13241,7 @@ def handle_catalog_entry(args: Dict) -> Any:
 def _parse_gradle_deps(content: str, source_file: str) -> List[Dict]:
     """Returns list of dep dicts with keys: groupId, artifactId, version,
     configuration, catalogRef, isPlatform, platformKind."""
+    content = _strip_gradle_comments(content)
     deps = []
     config_pattern = _GRADLE_CONFIGURATION_PATTERN
 
@@ -15458,6 +15461,8 @@ def _dedupe_gradle_resolved_deps(deps: List[Dict]) -> List[Dict]:
             "module": dep.get("module"),
             "configuration": dep.get("configuration", ""),
         }
+        if dep.get("configurationInputs"):
+            usage["configurationInputs"] = dep["configurationInputs"]
         if key in merged:
             usages = merged[key].setdefault("usages", [])
             if usage not in usages:
@@ -15477,6 +15482,7 @@ def _dedupe_gradle_resolved_deps(deps: List[Dict]) -> List[Dict]:
 _INIT_MODULE = "===MAVEN_MCP_MODULE==="
 _INIT_MODULE_END = "===MAVEN_MCP_MODULE_END==="
 _INIT_CONFIG = "===MAVEN_MCP_CONFIG==="
+_INIT_CONFIG_INPUT = "===MAVEN_MCP_CONFIG_INPUT==="
 _INIT_CONFIG_ERROR = "===MAVEN_MCP_CONFIG_ERROR==="
 _INIT_CONFIG_END = "===MAVEN_MCP_CONFIG_END==="
 _INIT_BUILDENV = "===MAVEN_MCP_BUILDENV==="
@@ -15579,6 +15585,11 @@ gradle.projectsEvaluated {
             println("===MAVEN_MCP_CONFIG=== " + cfg.name)
             try {
                 def root = cfg.incoming.resolutionResult.root
+                // Include inherited configurations, even for custom source
+                // sets and flavors. Reading the hierarchy resolves no graphs.
+                cfg.hierarchy.each { input ->
+                    println("===MAVEN_MCP_CONFIG_INPUT=== " + input.name)
+                }
                 root.dependencies.each { dep ->
                     if (dep instanceof ResolvedDependencyResult) {
                         def id = dep.selected.id
@@ -15631,11 +15642,15 @@ def _parse_gav_triplet(line: str) -> Optional[Tuple[str, str, str]]:
 
 def _parse_single_invocation_gradle_output(
     stdout: str,
+    *,
+    configuration_inputs: Optional[Dict[Tuple[str, str], Set[str]]] = None,
 ) -> Tuple[Dict[str, Dict[str, List[Tuple[str, str, str]]]], List[str], List[Tuple[str, str, str]], Optional[str]]:
     """Parse the init-script dump (#401) into
     ``{module: {configuration: [(group, artifact, version), ...]}}``, a list of
     per-configuration resolution-error strings, the buildEnvironment classpath
-    GAVs, and an optional buildEnvironment error string.
+    GAVs, and an optional buildEnvironment error string. When supplied,
+    configuration_inputs receives each finished module's configuration
+    hierarchy for declaration matching.
 
     A module is committed only when ``===MAVEN_MCP_MODULE_END===`` is seen, and
     buildenv GAVs only on ``===MAVEN_MCP_BUILDENV_END===``. A crash that leaves
@@ -15655,6 +15670,7 @@ def _parse_single_invocation_gradle_output(
     # and the error/end markers do not start with the start markers.
     pending_module: Optional[str] = None
     pending_configs: Dict[str, List[Tuple[str, str, str]]] = {}
+    pending_inputs: Dict[str, Set[str]] = {}
     current_config: Optional[str] = None
     pending_buildenv: List[Tuple[str, str, str]] = []
     in_buildenv = False
@@ -15662,11 +15678,15 @@ def _parse_single_invocation_gradle_output(
         if line.startswith(_INIT_MODULE):
             pending_module = line[len(_INIT_MODULE):].strip()
             pending_configs = {}
+            pending_inputs = {}
             current_config = None
             continue
         if line.startswith(_INIT_MODULE_END):
             if pending_module is not None:
                 modules[pending_module] = pending_configs
+                if configuration_inputs is not None:
+                    for name in pending_configs:
+                        configuration_inputs[(pending_module, name)] = pending_inputs.get(name, set())
             pending_module = None
             pending_configs = {}
             current_config = None
@@ -15674,6 +15694,10 @@ def _parse_single_invocation_gradle_output(
         if line.startswith(_INIT_CONFIG) and pending_module is not None:
             current_config = line[len(_INIT_CONFIG):].strip()
             pending_configs.setdefault(current_config, [])
+            continue
+        if line.startswith(_INIT_CONFIG_INPUT):
+            if pending_module is not None and current_config is not None:
+                pending_inputs.setdefault(current_config, set()).add(line[len(_INIT_CONFIG_INPUT):].strip())
             continue
         if line.startswith(_INIT_CONFIG_ERROR):
             if pending_module is not None and current_config is not None:
@@ -15734,7 +15758,10 @@ def _gradle_resolve_dependencies(project_root: str) -> Dict:
         )
         stdout = _stdout
 
-    modules, config_errors, buildenv_gavs, buildenv_error = _parse_single_invocation_gradle_output(stdout)
+    inputs: Dict[Tuple[str, str], Set[str]] = {}
+    modules, config_errors, buildenv_gavs, buildenv_error = _parse_single_invocation_gradle_output(
+        stdout, configuration_inputs=inputs,
+    )
     errors.extend(config_errors)
 
     # Non-zero is a failed invocation even when a prefix of module markers
@@ -15757,6 +15784,7 @@ def _gradle_resolve_dependencies(project_root: str) -> Dict:
             if configuration == "runtimeClasspath" and skip_bare_runtime:
                 continue
             gavs = config_map.get(configuration, [])
+            configuration_inputs = sorted(inputs.get((module, configuration), set()))
             for group_id, artifact_id, version in gavs:
                 collected.append({
                     "groupId": group_id,
@@ -15764,8 +15792,7 @@ def _gradle_resolve_dependencies(project_root: str) -> Dict:
                     "version": version,
                     "configuration": configuration,
                     "module": module_label,
-                    "resolvedBy": "gradle",
-                    "usages": [{"module": module_label, "configuration": configuration}],
+                    "configurationInputs": configuration_inputs,
                 })
             if (
                 gavs
@@ -15914,14 +15941,13 @@ def _collect_gradle_provenance(project_root: str) -> Dict:
                 entry = catalog_entry_map.get(f"{catalog_name}.lib.{alias}") or \
                         catalog_entry_map.get(f"{catalog_name}.lib.{dashed_alias}")
                 if entry:
-                    entry["usages"].append({"module": module, "configuration": dep["configuration"]})
+                    # The wrapper belongs to this accessor use. Other modules
+                    # can reference the same alias as an ordinary library.
+                    usage = {"module": module, "configuration": dep["configuration"]}
                     if dep.get("isPlatform"):
-                        entry["isPlatform"] = True
-                        if (
-                            dep.get("platformKind") == "enforcedPlatform"
-                            or not entry.get("platformKind")
-                        ):
-                            entry["platformKind"] = dep.get("platformKind")
+                        usage["isPlatform"] = True
+                        usage["platformKind"] = dep.get("platformKind")
+                    entry["usages"].append(usage)
             elif dep["groupId"] and dep["artifactId"]:
                 entry = {
                     "groupId": dep["groupId"],
@@ -15976,8 +16002,8 @@ def _collect_gradle_provenance(project_root: str) -> Dict:
                 "usages": [{"module": None, "configuration": "classpath"}],
             })
 
-    modules = _parse_settings_modules(settings_result["content"]) if settings_result else []
-    for module_path in modules:
+    modules = _parse_settings_modules(_strip_gradle_comments(settings_result["content"])) if settings_result else []
+    for module_path in dict.fromkeys(":" + name.lstrip(":") for name in modules if name.strip(":")):
         dir_path = _module_path_to_dir(project_root, module_path)
         for build_file in GRADLE_BUILD_FILES:
             path = os.path.join(dir_path, build_file)
@@ -15985,8 +16011,9 @@ def _collect_gradle_provenance(project_root: str) -> Dict:
                 continue
             with open(path, "r", encoding="utf-8", errors="replace") as fh:
                 content = fh.read()
-            process_build_file_deps(content, build_file, module_path)
-            process_plugins_block(content, build_file, module_path, False)
+            rel_file = os.path.relpath(path, project_root).replace(os.sep, "/")
+            process_build_file_deps(content, rel_file, module_path)
+            process_plugins_block(content, rel_file, module_path, False)
             dead_repo_hints.extend(_detect_dead_repo_hints(content, build_file, module_path))
             break
 
@@ -16065,113 +16092,135 @@ def _collect_gradle_provenance(project_root: str) -> Dict:
     return {"dependencies": dependencies, "deadRepositoryHints": dead_repo_hints}
 
 
-_PROVENANCE_SOURCE_PRIORITY = {
-    "catalog-library": 0,
-    "catalog-plugin": 1,
-    "plugins-dsl": 2,
-    "buildscript-classpath": 3,
-    "module-direct": 4,
-    "buildsrc": 5,
-    "convention-plugin": 6,
-}
+def _gradle_configuration_matches(usage: Dict, declared: str) -> bool:
+    """Match the declaring configuration, independently of version selection."""
+    resolved = usage.get("configuration", "")
+    if declared == resolved:
+        return bool(declared)
+    inputs = usage.get("configurationInputs")
+    if inputs:
+        return declared in inputs
+    # Dumps without a hierarchy can still identify a base or exact variant
+    # configuration. Never infer a runtime usage from an unrelated variant,
+    # compile-only, test, annotation processor or plugin declaration.
+    if not _is_production_runtime_configuration(resolved) or _is_test_configuration(declared):
+        return False
+    match = re.fullmatch(r"(\w*?)(?:[Ii]mplementation|[Aa]pi|[Rr]untimeOnly)", declared)
+    return bool(match and match[1] in ("", resolved[:-len("RuntimeClasspath")]))
 
 
-def _pick_best_provenance(candidates: List[Dict]) -> Optional[Dict]:
-    if not candidates:
-        return None
-    return min(
-        candidates,
-        key=lambda d: _PROVENANCE_SOURCE_PRIORITY.get(
-            (d.get("source") or {}).get("kind", ""), 99
-        ),
+def _gradle_source_order(source: Dict) -> Tuple[str, ...]:
+    return (
+        source.get("module") or "", source.get("configuration") or "",
+        _source_file_path(source), source.get("alias") or "",
+        source.get("requestedVersion") or "", source.get("platformKind") or "",
+        source.get("kind") or "", source.get("catalogName") or "",
     )
 
 
+def _gradle_platform_fields(sources: List[Dict]) -> Dict:
+    if not sources or not all(source.get("isPlatform") for source in sources):
+        return {}
+    kinds = {source.get("platformKind") for source in sources}
+    if len(kinds) == 1:
+        return {"isPlatform": True, "platformKind": kinds.pop()}
+    return {"isPlatform": True}
+
+
+# A declaration can contribute to several resolved variants. Its index is
+# the edit target, and each accessor use of one catalog alias has its own
+# usage index. Two literals in one file are independent targets.
+_GradleMatches = Dict[Tuple[int, int], Dict]
+
+
+def _gradle_source_evidence(
+    matches: _GradleMatches, provenance: List[Dict], *, complete: bool = True,
+) -> Dict:
+    sources = sorted(matches.values(), key=_gradle_source_order)
+    targets = {target for target, _ in matches}
+    ambiguous = not complete or len(targets) != 1
+    return {
+        "sources": sources,
+        "sourceAmbiguous": ambiguous,
+        "source": {"kind": "gradle-resolved"} if ambiguous else provenance[targets.pop()]["source"],
+        **(_gradle_platform_fields(sources) if complete else {}),
+    }
+
+
 def _merge_gradle_with_provenance(resolved: List[Dict], provenance: List[Dict]) -> List[Dict]:
-    prov_by_ga: Dict[Tuple[str, str], List[Dict]] = {}
-    for dep in provenance:
-        gid, aid = dep.get("groupId"), dep.get("artifactId")
-        if gid and aid:
-            prov_by_ga.setdefault((gid, aid), []).append(dep)
+    """Associate each usage before summarizing a selected GAV across modules."""
+    by_module: Dict[Tuple[str, str, str], _GradleMatches] = {}
+    for i, dep in enumerate(provenance):
+        if not (dep.get("groupId") and dep.get("artifactId") and dep.get("source")):
+            continue
+        # These separate builds have no project path in the consumer's
+        # graph. Their null module label is not evidence for the root.
+        if dep["source"].get("kind") in ("buildsrc", "convention-plugin"):
+            continue
+        for j, usage in enumerate(dep.get("usages") or []):
+            module = (usage.get("module") or "").lstrip(":")
+            key = (dep["groupId"], dep["artifactId"], module)
+            source = {
+                **dep["source"],
+                "module": usage.get("module"),
+                "configuration": usage.get("configuration", ""),
+                "requestedVersion": dep.get("version"),
+            }
+            if usage.get("isPlatform") or dep.get("isPlatform"):
+                source["isPlatform"] = True
+                source["platformKind"] = usage.get("platformKind") or dep.get("platformKind")
+            by_module.setdefault(key, {})[(i, j)] = source
 
     merged: List[Dict] = []
-    in_output_ga: set = set()
-    in_output_catalog: set = set()
-
-    for dep in resolved:
-        key = (dep["groupId"], dep["artifactId"])
-        entry = {
-            "groupId": dep["groupId"],
-            "artifactId": dep["artifactId"],
-            "version": dep["version"],
-            "resolvedBy": "gradle",
-            "usages": list(dep.get("usages") or []),
-        }
-        prov = _pick_best_provenance(prov_by_ga.get(key, []))
-        if prov and prov.get("source"):
-            source_kind = prov["source"].get("kind", "")
-            alias = prov["source"].get("alias")
-            prov_usages = prov.get("usages") or []
-            attach_catalog = (
-                source_kind not in ("catalog-library", "catalog-plugin")
-                or bool(prov_usages)
-            )
-            if attach_catalog:
-                entry["source"] = prov["source"]
-                if prov.get("isPlatform"):
-                    entry["isPlatform"] = True
-                    entry["platformKind"] = prov.get("platformKind")
-                if source_kind in ("catalog-library", "catalog-plugin") and alias:
-                    in_output_catalog.add((source_kind, alias))
-            else:
-                entry["source"] = {"kind": "gradle-resolved"}
-        else:
-            entry["source"] = {"kind": "gradle-resolved"}
-        merged.append(entry)
-        in_output_ga.add(key)
-
-    for prov in provenance:
-        gid, aid = prov.get("groupId"), prov.get("artifactId")
-        if not gid or not aid:
-            continue
-        source = prov.get("source") or {}
-        kind = source.get("kind", "")
-        alias = source.get("alias")
-        key = (gid, aid)
-        if kind in ("catalog-library", "catalog-plugin"):
-            catalog_key = (kind, alias) if alias else (kind, gid, aid)
-            if catalog_key in in_output_catalog:
-                continue
-            entry = {
-                "groupId": gid,
-                "artifactId": aid,
-                "version": prov.get("version"),
-                "resolvedBy": "provenance",
-                "source": source or {"kind": "unknown"},
-                "usages": list(prov.get("usages") or []),
+    used: Set[Tuple[int, int]] = set()
+    for dep in sorted(resolved, key=lambda d: (d["groupId"], d["artifactId"], d["version"])):
+        all_matches: _GradleMatches = {}
+        usages = []
+        for usage in sorted(dep.get("usages") or [], key=_gradle_source_order):
+            module = (usage.get("module") or "").lstrip(":")
+            candidates = by_module.get((dep["groupId"], dep["artifactId"], module), {})
+            matches = {
+                key: source for key, source in candidates.items()
+                if _gradle_configuration_matches(usage, source["configuration"])
             }
-            if prov.get("isPlatform"):
-                entry["isPlatform"] = True
-                entry["platformKind"] = prov.get("platformKind")
-            merged.append(entry)
-            in_output_catalog.add(catalog_key)
+            all_matches.update(matches)
+            usages.append({
+                "module": usage.get("module"),
+                "configuration": usage.get("configuration", ""),
+                **_gradle_source_evidence(matches, provenance),
+            })
+        used.update(all_matches)
+        merged.append({
+            **dep,
+            "resolvedBy": "gradle",
+            "usages": usages,
+            **_gradle_source_evidence(
+                all_matches, provenance, complete=all(u["sources"] for u in usages),
+            ),
+        })
+
+    # Unused aliases and unresolved declarations in other modules or source
+    # sets remain inventory rows. They cannot claim a resolved coordinate.
+    remaining: List[Dict] = []
+    for i, dep in enumerate(provenance):
+        if not (dep.get("groupId") and dep.get("artifactId")):
             continue
-        if key in in_output_ga:
+        usages = dep.get("usages") or []
+        unmatched = [usage for j, usage in enumerate(usages) if (i, j) not in used]
+        if usages and not unmatched:
             continue
         entry = {
-            "groupId": gid,
-            "artifactId": aid,
-            "version": prov.get("version"),
+            **dep,
             "resolvedBy": "provenance",
-            "source": source or {"kind": "unknown"},
-            "usages": list(prov.get("usages") or []),
+            "source": dep.get("source") or {"kind": "unknown"},
+            "usages": sorted(unmatched, key=_gradle_source_order),
+            **_gradle_platform_fields(unmatched),
         }
-        if prov.get("isPlatform"):
-            entry["isPlatform"] = True
-            entry["platformKind"] = prov.get("platformKind")
-        merged.append(entry)
-        in_output_ga.add(key)
-
+        remaining.append(entry)
+    merged.extend(sorted(remaining, key=lambda d: (
+        d["groupId"], d["artifactId"], d.get("version") or "", _gradle_source_order(d["source"]),
+        tuple(_gradle_source_order(usage) for usage in d["usages"]),
+    )))
     return merged
 
 
@@ -16200,12 +16249,14 @@ def scan_project(project_root: str, *, ctx: Optional["ResolutionContext"] = None
             resolved["dependencies"], provenance["dependencies"]
         )
         for dep in provenance["dependencies"]:
-            if dep.get("isPlatform") and dep.get("version"):
+            for usage in dep.get("usages", []):
+                if not dep.get("version") or not (usage.get("isPlatform") or dep.get("isPlatform")):
+                    continue
                 managed_pins.append({
                     "groupId": dep["groupId"],
                     "artifactId": dep["artifactId"],
                     "version": dep["version"],
-                    "module": (dep.get("usages") or [{}])[0].get("module"),
+                    "module": usage.get("module"),
                 })
         result: Dict[str, Any] = {
             "buildSystem": "gradle",
@@ -16253,41 +16304,27 @@ def _source_file_path(source: Dict) -> str:
 def flatten_scan_result(scan: Dict) -> Dict:
     deps = []
     for dep in scan["dependencies"]:
-        source_file = _source_file_path(dep["source"])
-        source_kind = dep["source"]["kind"]
-        usages = dep.get("usages", [])
-
-        def _flat_entry(configuration: str, module: Optional[str]) -> Dict:
+        for usage in dep.get("usages") or [{"configuration": "(unused)", "module": None}]:
+            source = usage.get("source") or dep["source"]
             entry = {
                 "groupId": dep["groupId"],
                 "artifactId": dep["artifactId"],
                 "version": dep["version"],
-                "configuration": configuration,
-                "module": module,
-                "source": source_file,
-                "sourceKind": source_kind,
+                "configuration": usage.get("configuration", ""),
+                "module": usage.get("module"),
+                "source": _source_file_path(source),
+                "sourceKind": source["kind"],
             }
-            if dep.get("isPlatform"):
+            if "sources" in usage:
+                entry["sources"] = usage["sources"]
+                entry["sourceAmbiguous"] = usage["sourceAmbiguous"]
+            if usage.get("isPlatform") or dep.get("isPlatform"):
                 entry["isPlatform"] = True
-                entry["platformKind"] = dep.get("platformKind")
-            if dep.get("effectiveVersion") is not None:
-                entry["effectiveVersion"] = dep["effectiveVersion"]
-            if dep.get("managedBy") is not None:
-                entry["managedBy"] = dep["managedBy"]
-            if dep.get("resolvedBy") is not None:
-                entry["resolvedBy"] = dep["resolvedBy"]
-            return entry
-
-        if not usages:
-            deps.append(_flat_entry("(unused)", None))
-        else:
-            for usage in usages:
-                deps.append(
-                    _flat_entry(
-                        usage.get("configuration", ""),
-                        usage.get("module"),
-                    )
-                )
+                entry["platformKind"] = usage.get("platformKind") or dep.get("platformKind")
+            for key in ("effectiveVersion", "managedBy", "resolvedBy"):
+                if dep.get(key) is not None:
+                    entry[key] = dep[key]
+            deps.append(entry)
     result = {
         "buildSystem": scan["buildSystem"],
         "dependencies": deps,
@@ -17190,13 +17227,9 @@ def handle_audit_project_dependencies(args: Dict) -> Any:
         source = dep["source"]
         kind = source.get("kind", "")
         usages = dep.get("usages", [])
-        if kind in ("catalog-library", "catalog-plugin"):
-            if not usages:
-                return True  # unused catalog entries always included
-            return any(not _is_test_configuration(u.get("configuration", "")) for u in usages)
         if not usages:
-            return False
-        return not _is_test_configuration(usages[0].get("configuration", ""))
+            return kind in ("catalog-library", "catalog-plugin")
+        return any(not _is_test_configuration(u.get("configuration", "")) for u in usages)
 
     filtered = scan["dependencies"] if not production_only else [
         d for d in scan["dependencies"] if is_included_in_production(d)
@@ -17210,6 +17243,17 @@ def handle_audit_project_dependencies(args: Dict) -> Any:
 
     audit_deps: List[Dict] = []
 
+    def _audit_source_fields(dep: Dict) -> Dict[str, Any]:
+        usages = dep.get("usages", [])
+        fields = {"source": dep["source"], "usages": usages}
+        for key in ("module", "configuration"):
+            values = {usage.get(key) for usage in usages}
+            fields[key] = values.pop() if len(values) == 1 else None
+        for key in ("resolvedBy", "sources", "sourceAmbiguous", "isPlatform", "platformKind"):
+            if key in dep:
+                fields[key] = dep[key]
+        return fields
+
     def _audit_error_entry(
         dep: Dict, current_version: Optional[str], error_msg: str,
         resolved_from: Optional[Dict] = None,
@@ -17218,10 +17262,7 @@ def handle_audit_project_dependencies(args: Dict) -> Any:
             "groupId": dep["groupId"],
             "artifactId": dep["artifactId"],
             "currentVersion": current_version,
-            "source": dep["source"],
-            "usages": dep.get("usages", []),
-            "module": (dep.get("usages") or [{}])[0].get("module"),
-            "configuration": (dep.get("usages") or [{}])[0].get("configuration"),
+            **_audit_source_fields(dep),
             "error": error_msg,
         }
         if resolved_from is not None:
@@ -17270,10 +17311,7 @@ def handle_audit_project_dependencies(args: Dict) -> Any:
                 "currentVersion": current_version,
                 "currentLine": version_line(current_version),
                 "candidates": select_candidates(metadata["versions"], current_version),
-                "source": dep["source"],
-                "usages": dep.get("usages", []),
-                "module": (dep.get("usages") or [{}])[0].get("module"),
-                "configuration": (dep.get("usages") or [{}])[0].get("configuration"),
+                **_audit_source_fields(dep),
             }
             current_stability = classify_version(current_version)
             if current_stability is not None:
@@ -17289,9 +17327,6 @@ def handle_audit_project_dependencies(args: Dict) -> Any:
                 entry["effectiveVersion"] = dep["effectiveVersion"]
             if dep.get("managedBy") is not None:
                 entry["managedBy"] = dep["managedBy"]
-            if dep.get("isPlatform"):
-                entry["isPlatform"] = True
-                entry["platformKind"] = dep.get("platformKind")
             return entry
         except Exception as e:
             # str(e) is safe here: fetch_metadata's own messages are redacted
@@ -17333,14 +17368,8 @@ def handle_audit_project_dependencies(args: Dict) -> Any:
         entry = {
             "groupId": dep["groupId"],
             "artifactId": dep["artifactId"],
-            "source": dep["source"],
-            "usages": dep.get("usages", []),
-            "module": (dep.get("usages") or [{}])[0].get("module"),
-            "configuration": (dep.get("usages") or [{}])[0].get("configuration"),
+            **_audit_source_fields(dep),
         }
-        if dep.get("isPlatform"):
-            entry["isPlatform"] = True
-            entry["platformKind"] = dep.get("platformKind")
         audit_deps.append(entry)
 
     # Vulnerability check — deduplicate per GAV.
@@ -18037,6 +18066,32 @@ _MANAGED_BY_SCHEMA: Dict[str, Any] = {
     },
     "required": ["kind"],
 }
+_GRADLE_SOURCE_FIELDS: Dict[str, Any] = {
+    "sourceAmbiguous": {
+        "type": "boolean",
+        "description": "True when no single declaration covers every resolved usage in this row.",
+    },
+    "sources": {
+        "type": "array",
+        "description": "Matching Gradle declarations, including their requested versions before selection.",
+        "items": {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string"},
+                "file": {"type": "string"},
+                "tomlPath": {"type": "string"},
+                "catalogName": {"type": "string"},
+                "alias": {"type": "string"},
+                "module": {"type": ["string", "null"]},
+                "configuration": {"type": "string"},
+                "requestedVersion": {"type": ["string", "null"]},
+                "isPlatform": {"type": "boolean"},
+                "platformKind": {"type": ["string", "null"]},
+            },
+            "required": ["kind", "module", "configuration", "requestedVersion"],
+        },
+    },
+}
 # Per-vulnerability shape built by `_vuln_info_from_osv` — shared by
 # get_dependency_vulnerabilities and get_vulnerability_paths.
 _VULN_ITEM_SCHEMA: Dict[str, Any] = {
@@ -18371,7 +18426,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "scan_project_dependencies",
-        "description": "Scan a Gradle or Maven project. Maven management uses each module's declared parents and imports (effectiveVersion, managedBy). Missing parent and BOM POMs may require repository access. Check partial and mavenIssues for incomplete coverage.",
+        "description": "Scan a Gradle or Maven project. Gradle rows show selected versions and matching sources for each usage. Check sourceAmbiguous before editing. Maven management uses each module's declared parents and imports (effectiveVersion, managedBy). Missing parent and BOM POMs may require repository access. Check partial and mavenIssues for incomplete coverage.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -18398,6 +18453,8 @@ TOOLS: List[Dict[str, Any]] = [
                             "module": {"type": ["string", "null"]},
                             "source": {"type": "string"},
                             "sourceKind": {"type": "string"},
+                            "resolvedBy": {"type": "string"},
+                            **_GRADLE_SOURCE_FIELDS,
                         },
                         "required": [
                             "groupId", "artifactId", "version", "configuration",
@@ -18993,7 +19050,20 @@ TOOLS: List[Dict[str, Any]] = [
                             "effectiveVersion": {"type": "string"},
                             "managedBy": _MANAGED_BY_SCHEMA,
                             "source": {"type": "object"},
-                            "usages": {"type": "array"},
+                            "resolvedBy": {"type": "string"},
+                            **_GRADLE_SOURCE_FIELDS,
+                            "usages": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "module": {"type": ["string", "null"]},
+                                        "configuration": {"type": "string"},
+                                        "source": {"type": "object"},
+                                        **_GRADLE_SOURCE_FIELDS,
+                                    },
+                                },
+                            },
                             "module": {"type": ["string", "null"]},
                             "configuration": {"type": ["string", "null"]},
                             "published": _PUBLISHED_SCHEMA,

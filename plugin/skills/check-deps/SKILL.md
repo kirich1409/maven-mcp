@@ -52,7 +52,12 @@ Partition audit and compare rows before the upgrade table. Partition `error` fir
 - **module-direct** — module, file, artifact, current, candidates, configuration; flag catalog drift
 - **plugins-dsl** — split settings `pluginManagement` vs root/module `plugins {}`
 - **buildscript-classpath** — artifact, current, candidates, file; note legacy style
-- **gradle-resolved** — Gradle-resolved direct dependency with no matching build-file provenance
+- **gradle-resolved** — show each usage and its possible declarations from `usages[].sources`. Say when a usage has no match.
+- **buildsrc** / **convention-plugin** — report these declarations separately. A shared coordinate alone cannot tie them to a specific consuming module.
+
+For Gradle, compare the selected `currentVersion` with each declaration's
+`requestedVersion`. Include the module and declaring configuration when they differ.
+Keep unused aliases separate from resolved usages.
 
 **Partial lookup:** surface `repositoryErrors` and `warnings`. The available candidates cover only the repositories that answered. Show conflicting `published` tags by `repository` and never use `latest` or `release` to choose a pin. With a partial lookup, skip the all-up-to-date conclusion below.
 
@@ -282,6 +287,13 @@ One CVE, in this order. Same row as `/upgrade-closure`. Do not paraphrase `summa
 9. When the node is not the target and `clearedBySelection` is false: this coordinate is not the line being edited; clearing it needs a constraint or a higher root, and this preview does not propose that pin.
 
 ## Step 4 — Edit pass
+
+Check `sourceAmbiguous` before editing a Gradle dependency. When true, inspect the
+matching declarations per usage and confirm the intended module or shared change.
+Never use input order or a coincidentally matching version to choose a file.
+If the selected version differs from the request, trace the platform, constraint or
+substitution before changing a literal. For a shared catalog alias, show all affected
+modules before applying the edit.
 
 Apply only the groups the user confirms, after the preview above. Touch only version values:
 

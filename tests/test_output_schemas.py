@@ -31,7 +31,7 @@ import os
 import unittest
 import unittest.mock
 
-from _helpers import server, mock_urlopen, http_error, temp_project, temp_cache_dir, empty_ctx
+from _helpers import server, mock_urlopen, http_error, temp_project, temp_cache_dir, empty_ctx, mock_gradle_resolve, write_fake_gradlew
 
 # Empty: every tool declares an outputSchema. The accounted-for test still
 # fails if a new tool is added without one (or with one that the set misses).
@@ -104,6 +104,18 @@ def _assert_schema_properties_subset(instance, schema, path="$"):
     elif isinstance(instance, list) and schema.get("items"):
         for i, item in enumerate(instance):
             _assert_schema_properties_subset(item, schema["items"], f"{path}[{i}]")
+
+
+def _observed_shape(samples):
+    """Combine property names only, after validating each real response."""
+    objects = [sample for sample in samples if isinstance(sample, dict)]
+    if objects:
+        return {
+            key: _observed_shape([obj[key] for obj in objects if key in obj])
+            for key in set().union(*objects)
+        }
+    items = [item for sample in samples if isinstance(sample, list) for item in sample]
+    return [_observed_shape(items)] if items else samples[0]
 
 
 def _minimal_valid_arguments(tool_name):
@@ -644,15 +656,34 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
         payload = json.loads(result["content"][0]["text"])
         self.assertEqual(result["structuredContent"], payload)
         tool = next(t for t in server.TOOLS if t["name"] == name)
-        # Some optional keys are exclusive to another outcome of the same
-        # handler. Validate all outcomes, then check their combined coverage.
-        observed = {}
-        for other in other_responses:
-            validate_against_schema(other, tool["outputSchema"])
-            observed.update(other)
-        _assert_schema_properties_subset({**observed, **payload}, tool["outputSchema"])
-        validate_against_schema(payload, tool["outputSchema"])
+        # Maven management and Gradle provenance are mutually exclusive,
+        # including inside dependencies and usages.
+        responses = [payload, *other_responses]
+        for sample in responses:
+            validate_against_schema(sample, tool["outputSchema"])
+        observed = _observed_shape(responses) if other_responses else payload
+        _assert_schema_properties_subset(observed, tool["outputSchema"])
         return payload
+
+    def _gradle_response(self, handler):
+        files = {
+            "gradle/libs.versions.toml": '[libraries]\nbom = { module = "g:bom", version = "1" }\n',
+            "build.gradle.kts": (
+                'dependencies {\n  implementation(platform(libs.bom))\n  implementation("g:lib")\n}'
+            ),
+        }
+        deps = [{
+            "groupId": "g", "artifactId": artifact, "version": "1.0",
+            "usages": [{"module": None, "configuration": "runtimeClasspath"}],
+        } for artifact in ("bom", "lib")]
+        with temp_project(files) as root, mock_gradle_resolve(deps), unittest.mock.patch.object(
+            server, "fetch_metadata", return_value={"versions": ["1.0"]},
+        ), unittest.mock.patch.object(server, "check_relocation", return_value=None):
+            write_fake_gradlew(root)
+            args = {"projectPath": root}
+            if handler is server.handle_audit_project_dependencies:
+                args["includeVulnerabilities"] = False
+            return handler(args)
 
     def test_get_dependency_changes(self):
         markdown = "## [2.0.0]\n\nShipped the thing\n"
@@ -702,6 +733,7 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
         self.assertIn("changelogUrl", out)
 
     def test_scan_project_dependencies(self):
+        gradle = self._gradle_response(server.handle_scan_project_dependencies)
         pom = (
             "<project><profiles><profile><id>ci</id></profile></profiles>"
             "<parent><groupId>com.example</groupId><artifactId>base</artifactId>"
@@ -721,7 +753,7 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
         with temp_project({"pom.xml": pom}) as root, unittest.mock.patch.object(
             server, "build_resolution_context", return_value=empty_ctx()
         ), unittest.mock.patch.object(server, "locate_pom", side_effect=server.fetch_pom):
-            out = self._dispatch("scan_project_dependencies", {"projectPath": root})
+            out = self._dispatch("scan_project_dependencies", {"projectPath": root}, other_responses=[gradle])
         self.assertEqual(out["buildSystem"], "maven")
         self.assertEqual(out["dependencies"][0]["artifactId"], "lib")
 
@@ -817,6 +849,7 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
         self.assertEqual(out["results"][0]["scorecard"]["generatedBy"], "OpenSSF")
 
     def test_audit_project_dependencies(self):
+        gradle = self._gradle_response(server.handle_audit_project_dependencies)
         pom = (
             "<project>"
             "<profiles><profile><id>ci</id></profile></profiles>"
@@ -866,7 +899,7 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
                 server._metadata_url(server.MAVEN_CENTRAL_URL, "com.example", "lib"),
                 200, _metadata_xml(["1.2.3", "1.3.0"]),
             )
-            out = self._dispatch("audit_project_dependencies", {"projectPath": root, "onlyIssues": True})
+            out = self._dispatch("audit_project_dependencies", {"projectPath": root, "onlyIssues": True}, other_responses=[gradle])
         self.assertEqual(out["summary"]["total"], 1)
         self.assertEqual(out["summary"]["incompleteChecks"], 2)
         self.assertEqual(out["summary"]["advisoriesWithoutDetails"], 1)
