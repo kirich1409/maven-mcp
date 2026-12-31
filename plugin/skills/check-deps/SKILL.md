@@ -14,6 +14,8 @@ Scan the current project and report which dependencies have newer versions avail
 apply the updates the user confirms. Prefer the plugin MCP tools — they use project-declared
 repositories, version classification, and OSV hydration already implemented in the server.
 
+If `observedAt` is present, report the cached observation time. Use the row time when available. Do not describe a cached result as a fresh check.
+
 ## Step 1 — Audit via MCP (preferred)
 
 Call **`audit_project_dependencies`** with:

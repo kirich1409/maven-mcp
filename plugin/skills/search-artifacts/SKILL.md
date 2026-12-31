@@ -12,6 +12,8 @@ disable-model-invocation: true
 Search for Maven artifacts by keyword or partial coordinate when the exact
 `groupId:artifactId` isn't known.
 
+If `observedAt` is present, report the cached observation time. Use the row time when available. Do not describe a cached result as a fresh check.
+
 ## Steps
 
 1. Pass the user's keyword, field query such as `g:io.ktor`, or coordinate to

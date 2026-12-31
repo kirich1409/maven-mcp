@@ -6,6 +6,7 @@ No external dependencies; Python 3.9+ standard library only.
 
 import base64
 import concurrent.futures
+import contextvars
 import ctypes
 import datetime
 import email.utils
@@ -649,6 +650,41 @@ def _maven_mcp_cache_root() -> str:
 # Persistent file cache
 # ---------------------------------------------------------------------------
 
+# None disables collection outside a tool. An empty string starts a fresh
+# scope. Fixed-width UTC values sort chronologically, including fractions.
+_cache_time: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "cache_time", default=None,
+)
+
+
+def _note_cache_time(stamp: Optional[str]) -> None:
+    current = _cache_time.get()
+    if stamp and current is not None and (not current or stamp < current):
+        _cache_time.set(stamp)
+
+
+def _capture_cache_time(fn: Callable, *args: Any, **kwargs: Any) -> Tuple[Any, Optional[str]]:
+    """Isolate a request, a batch row or a worker, even on exceptions."""
+    token = _cache_time.set("")
+    try:
+        return fn(*args, **kwargs), _cache_time.get()
+    finally:
+        _cache_time.reset(token)
+
+
+def _with_observed_at(fn: Callable) -> Callable:
+    """Expose the oldest contributing disk hit on a returned answer."""
+    @functools.wraps(fn)
+    def answer(*args: Any, **kwargs: Any) -> Any:
+        value, stamp = _capture_cache_time(fn, *args, **kwargs)
+        _note_cache_time(stamp)
+        if stamp and isinstance(value, dict):
+            value["observedAt"] = stamp
+        return value
+
+    return answer
+
+
 class FileCache:
     """On-disk response cache for Maven read paths.
 
@@ -721,7 +757,10 @@ class FileCache:
             effective_ttl = ttl if (status == 200 or negative_ttl is None) else negative_ttl
             if _now() - entry["ts"] > effective_ttl:
                 return None
-            return (status, base64.b64decode(entry["body_b64"]))
+            body = base64.b64decode(entry["body_b64"], validate=True)
+            instant = datetime.datetime.fromtimestamp(entry["ts"], datetime.timezone.utc)
+            _note_cache_time(instant.strftime("%Y-%m-%dT%H:%M:%S.%fZ"))
+            return status, body
         except Exception:
             return None
 
@@ -895,7 +934,11 @@ def _map_parallel(
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
     future_map: Dict[concurrent.futures.Future, int] = {}
     try:
-        future_map = {executor.submit(fn, item): i for i, item in enumerate(items)}
+        # A thread can outlive a deadline. Only merge observations from
+        # completed slots that actually contribute to the returned answer.
+        future_map = {
+            executor.submit(_capture_cache_time, fn, item): i for i, item in enumerate(items)
+        }
         pending = set(future_map)
         while pending:
             timeout: Optional[float] = None
@@ -909,7 +952,8 @@ def _map_parallel(
                 pending, timeout=timeout, return_when=concurrent.futures.FIRST_COMPLETED
             )
             for future in done:
-                results[future_map[future]] = future.result()
+                results[future_map[future]], stamp = future.result()
+                _note_cache_time(stamp)
             if deadline is not None and not done:
                 # wait()'s own timeout elapsed with nothing finished yet.
                 partial = True
@@ -2415,6 +2459,7 @@ def _metadata_probe_error(
     return f"HTTP {status} from {_strip_userinfo(entry['name'])}"
 
 
+@_with_observed_at
 def _probe_metadata(
     group_id: str, artifact_id: str, ctx: ResolutionContext, *, live: bool = False,
 ) -> Dict[str, Any]:
@@ -2596,6 +2641,8 @@ def _attach_version_provenance(
     Audit workers can share metadata. Only the result and its freshly
     selected candidates/line rows are modified.
     """
+    # An audit can reuse the same metadata across multiple modules.
+    _note_cache_time(metadata.get("observedAt"))
     if metadata.get("published"):
         result["published"] = metadata["published"]
     for field in ("availableLines", "candidates"):
@@ -3270,6 +3317,7 @@ def _parse_manifest_min_sdk(payload: Optional[bytes]) -> Optional[int]:
     return int(match.group(1))
 
 
+@_with_observed_at
 def handle_get_aar_sdk_requirements(args: Dict) -> Any:
     """Read AAR SDK floors for one confirmed candidate version.
 
@@ -11801,6 +11849,7 @@ def _match_eol_cycle(cycles: List[Dict[str, Any]], version: str) -> Optional[Dic
     return best
 
 
+@_with_observed_at
 def _eol_status_for_version(product: str, version: str) -> Dict[str, Any]:
     """One ``{product, requestedVersion, …}`` result item for ``get_eol_status`` (#415)."""
     item: Dict[str, Any] = {"product": product, "requestedVersion": version}
@@ -16261,6 +16310,7 @@ def flatten_scan_result(scan: Dict) -> Dict:
 # Tool handlers
 # ---------------------------------------------------------------------------
 
+@_with_observed_at
 def handle_get_latest_version(args: Dict) -> Any:
     group_id = args["groupId"]
     artifact_id = args["artifactId"]
@@ -16325,6 +16375,7 @@ def handle_get_latest_version(args: Dict) -> Any:
     return result
 
 
+@_with_observed_at
 def handle_check_version_exists(args: Dict) -> Any:
     """Successful tri-state. Never raises, so a degraded lookup is not isError.
 
@@ -16365,9 +16416,11 @@ def handle_check_version_exists(args: Dict) -> Any:
     return result
 
 
+@_with_observed_at
 def handle_check_multiple_dependencies(args: Dict) -> Any:
     ctx = build_resolution_context(args)
 
+    @_with_observed_at
     def _check_one(dep: Dict) -> Dict[str, Any]:
         # Provenance is the repo that lists the bare stable, not the first
         # HTTP 200. No bare stable omits latestVersion and resolvedFrom and
@@ -16407,9 +16460,11 @@ def handle_check_multiple_dependencies(args: Dict) -> Any:
     return {"results": results}
 
 
+@_with_observed_at
 def handle_compare_dependency_versions(args: Dict) -> Any:
     ctx = build_resolution_context(args)
 
+    @_with_observed_at
     def _compare_one(dep: Dict) -> Dict[str, Any]:
         # The row lists candidates and does not name one version, so
         # resolvedFrom is omitted. A declared 401, 403, or 5xx still warns.
@@ -16454,6 +16509,7 @@ def handle_compare_dependency_versions(args: Dict) -> Any:
     return {"results": results, "summary": {"total": len(results)}}
 
 
+@_with_observed_at
 def handle_get_dependency_changes(args: Dict) -> Any:
     ctx = build_resolution_context(args)
     return _get_dependency_changes_impl(
@@ -16465,6 +16521,7 @@ def handle_get_dependency_changes(args: Dict) -> Any:
     )
 
 
+@_with_observed_at
 def handle_expand_bom(args: Dict) -> Any:
     ctx = build_resolution_context(args)
     group_id = args["groupId"]
@@ -16479,6 +16536,7 @@ def handle_expand_bom(args: Dict) -> Any:
     }
 
 
+@_with_observed_at
 def handle_get_transitive_graph(args: Dict) -> Any:
     """MCP handler for ``get_transitive_graph`` (#287)."""
     ctx = build_resolution_context(args)
@@ -16487,6 +16545,7 @@ def handle_get_transitive_graph(args: Dict) -> Any:
     )
 
 
+@_with_observed_at
 def handle_get_vulnerability_paths(args: Dict) -> Any:
     """MCP handler for ``get_vulnerability_paths`` (#413)."""
     ctx = build_resolution_context(args)
@@ -16495,6 +16554,7 @@ def handle_get_vulnerability_paths(args: Dict) -> Any:
     )
 
 
+@_with_observed_at
 def handle_detect_dependency_conflicts(args: Dict) -> Any:
     """MCP handler for ``detect_dependency_conflicts`` (#287)."""
     project_path = args.get("projectPath") or os.getcwd()
@@ -16503,6 +16563,7 @@ def handle_detect_dependency_conflicts(args: Dict) -> Any:
     return detect_dependency_conflicts(project_path, build_system=build_system, ctx=ctx)
 
 
+@_with_observed_at
 def handle_scan_project_dependencies(args: Dict) -> Any:
     project_path = args.get("projectPath") or os.getcwd()
     ctx = build_resolution_context(args)
@@ -16541,6 +16602,8 @@ def _verify_safe_upgrades(
             published.append({"groupId": group_id, "artifactId": artifact_id, "version": version})
         for row in by_gav[group_id, artifact_id, version]:
             candidate = row["safeUpgrade"]
+            if probe and probe.metadata and probe.metadata.get("observedAt"):
+                candidate["observedAt"] = probe.metadata["observedAt"]
             if probe and probe.entry:
                 if probe.metadata is not None:
                     _attach_listing(candidate, probe.metadata, version)
@@ -16575,6 +16638,7 @@ def _verify_safe_upgrades(
                     candidate["reason"] = "OSV reported advisories at this version"
 
 
+@_with_observed_at
 def handle_get_dependency_vulnerabilities(args: Dict) -> Any:
     original_deps = args["dependencies"]
     deadline = _now() + TOOL_DEADLINE if args.get("verifySafeUpgrade") is True else None
@@ -16653,6 +16717,7 @@ def handle_get_dependency_vulnerabilities(args: Dict) -> Any:
     return _with_capability(out, capability)
 
 
+@_with_observed_at
 def handle_get_dependency_health(args: Dict) -> Any:
     ctx = build_resolution_context(args)
 
@@ -16663,6 +16728,7 @@ def handle_get_dependency_health(args: Dict) -> Any:
     # raised further down still propagates and fails the whole call, matching
     # the original code, which had no try/except around the rest of the body
     # either. #400 changes performance, not error-handling semantics.
+    @_with_observed_at
     def _check_one(dep: Dict) -> Dict[str, Any]:
         group_id = dep["groupId"]
         artifact_id = dep["artifactId"]
@@ -16829,6 +16895,7 @@ def handle_get_dependency_health(args: Dict) -> Any:
     return {"results": results}
 
 
+@_with_observed_at
 def handle_search_artifacts(args: Dict) -> Any:
     query = args["query"]
     # Bound direct calls too, before constructing the search URL.
@@ -16845,6 +16912,7 @@ def handle_search_artifacts(args: Dict) -> Any:
     return search_artifacts_with_backend(query, limit, ctx, rtype)
 
 
+@_with_observed_at
 def handle_get_dependency_license(args: Dict) -> Any:
     """Batch license intelligence for Maven dependencies (#300)."""
     deps = list(args.get("dependencies") or [])
@@ -16853,6 +16921,7 @@ def handle_get_dependency_license(args: Dict) -> Any:
         deps = deps[:MAX_LICENSE_DEPENDENCIES]
     ctx = build_resolution_context(args)
 
+    @_with_observed_at
     def _license_one(dep: Dict) -> Dict[str, Any]:
         group_id = dep["groupId"]
         artifact_id = dep["artifactId"]
@@ -16870,6 +16939,7 @@ def handle_get_dependency_license(args: Dict) -> Any:
     return {"results": results}
 
 
+@_with_observed_at
 def handle_check_license_compliance(args: Dict) -> Any:
     """Aggregate transitive licenses and flag policy violations (#289)."""
     deps = list(args.get("dependencies") or [])
@@ -17084,6 +17154,7 @@ def _audit_deadline_skip_error(
     return message
 
 
+@_with_observed_at
 def handle_audit_project_dependencies(args: Dict) -> Any:
     project_path = args.get("projectPath") or os.getcwd()
     include_vulns = args.get("includeVulnerabilities", True)
@@ -17173,6 +17244,7 @@ def handle_audit_project_dependencies(args: Dict) -> Any:
     metadata_cache_lock = threading.Lock()
     probe_board = _AuditProbeBoard()
 
+    @_with_observed_at
     def _fetch_one_audit_dep(dep: Dict) -> Dict[str, Any]:
         # Only ever called on deps_with_version (line ~9691, already filtered to a
         # truthy _effective_version) -- the `or ""` never actually fires; it exists
@@ -17380,6 +17452,7 @@ def handle_audit_project_dependencies(args: Dict) -> Any:
                 unique_license_keys.append(gav_key)
                 unique_license_items.append((a["groupId"], a["artifactId"], ver))
 
+        @_with_observed_at
         def _fetch_one_license(item: Tuple[str, str, str]) -> Dict[str, Any]:
             gid, aid, ver = item
             try:
@@ -17413,6 +17486,8 @@ def handle_audit_project_dependencies(args: Dict) -> Any:
                 continue
             gav_key = f"{a['groupId']}:{a['artifactId']}:{ver}"
             lic = license_cache[gav_key]
+            if lic.get("observedAt"):
+                a["observedAt"] = min(a.get("observedAt", lic["observedAt"]), lic["observedAt"])
             license_entries.append(lic)
             signals = a.setdefault("signals", [])
             cat = lic.get("category") or "unknown"
@@ -17842,6 +17917,7 @@ def handle_check_version_compatibility(args: Dict) -> Any:
     )
 
 
+@_with_observed_at
 def handle_get_eol_status(args: Dict) -> Any:
     """MCP handler for ``get_eol_status`` (#415)."""
     return get_eol_status(
@@ -17852,6 +17928,7 @@ def handle_get_eol_status(args: Dict) -> Any:
     )
 
 
+@_with_observed_at
 def handle_compare_upgrade_closure(args: Dict) -> Any:
     """MCP handler for ``compare_upgrade_closure``."""
     return compare_upgrade_closure(args)
@@ -17869,6 +17946,10 @@ def handle_compare_upgrade_closure(args: Dict) -> Any:
 # stay free to grow additive fields later without that being a breaking
 # change against clients validating strictly — the MCP spec's own
 # `outputSchema` example (server/tools) does the same.
+_OBSERVED_AT_SCHEMA: Dict[str, Any] = {
+    "type": "string",
+    "description": "UTC time of the oldest disk-cache observation used. Omitted on live reads.",
+}
 _GAV_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -17974,6 +18055,7 @@ _VULN_ITEM_SCHEMA: Dict[str, Any] = {
 _SAFE_UPGRADE_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
+        "observedAt": _OBSERVED_AT_SCHEMA,
         "version": {"type": "string"},
         "fixesAllKnown": {"type": "boolean"},
         "verification": {
@@ -17993,6 +18075,7 @@ _SAFE_UPGRADE_SCHEMA: Dict[str, Any] = {
 _LICENSE_RESULT_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
+        "observedAt": _OBSERVED_AT_SCHEMA,
         "groupId": {"type": "string"},
         "artifactId": {"type": "string"},
         "version": {"type": "string"},
@@ -18052,6 +18135,7 @@ TOOLS: List[Dict[str, Any]] = [
         "outputSchema": {
             "type": "object",
             "properties": {
+                "observedAt": _OBSERVED_AT_SCHEMA,
                 "groupId": {"type": "string"},
                 "artifactId": {"type": "string"},
                 "latestVersion": {"type": "string"},
@@ -18100,6 +18184,7 @@ TOOLS: List[Dict[str, Any]] = [
         "outputSchema": {
             "type": "object",
             "properties": {
+                "observedAt": _OBSERVED_AT_SCHEMA,
                 "groupId": {"type": "string"},
                 "artifactId": {"type": "string"},
                 "version": {"type": "string"},
@@ -18146,11 +18231,13 @@ TOOLS: List[Dict[str, Any]] = [
         "outputSchema": {
             "type": "object",
             "properties": {
+                "observedAt": _OBSERVED_AT_SCHEMA,
                 "results": {
                     "type": "array",
                     "items": {
                         "type": "object",
                         "properties": {
+                            "observedAt": _OBSERVED_AT_SCHEMA,
                             "groupId": {"type": "string"},
                             "artifactId": {"type": "string"},
                             "latestVersion": {"type": "string"},
@@ -18198,11 +18285,13 @@ TOOLS: List[Dict[str, Any]] = [
         "outputSchema": {
             "type": "object",
             "properties": {
+                "observedAt": _OBSERVED_AT_SCHEMA,
                 "results": {
                     "type": "array",
                     "items": {
                         "type": "object",
                         "properties": {
+                            "observedAt": _OBSERVED_AT_SCHEMA,
                             "groupId": {"type": "string"},
                             "artifactId": {"type": "string"},
                             "currentVersion": {"type": "string"},
@@ -18251,6 +18340,7 @@ TOOLS: List[Dict[str, Any]] = [
         "outputSchema": {
             "type": "object",
             "properties": {
+                "observedAt": _OBSERVED_AT_SCHEMA,
                 "groupId": {"type": "string"},
                 "artifactId": {"type": "string"},
                 "fromVersion": {"type": "string"},
@@ -18292,6 +18382,7 @@ TOOLS: List[Dict[str, Any]] = [
         "outputSchema": {
             "type": "object",
             "properties": {
+                "observedAt": _OBSERVED_AT_SCHEMA,
                 "buildSystem": {"type": "string"},
                 "dependencies": {
                     "type": "array",
@@ -18339,6 +18430,7 @@ TOOLS: List[Dict[str, Any]] = [
         "outputSchema": {
             "type": "object",
             "properties": {
+                "observedAt": _OBSERVED_AT_SCHEMA,
                 "groupId": {"type": "string"},
                 "artifactId": {"type": "string"},
                 "version": {"type": "string"},
@@ -18365,6 +18457,7 @@ TOOLS: List[Dict[str, Any]] = [
         "outputSchema": {
             "type": "object",
             "properties": {
+                "observedAt": _OBSERVED_AT_SCHEMA,
                 "groupId": {"type": "string"},
                 "artifactId": {"type": "string"},
                 "version": {"type": "string"},
@@ -18404,6 +18497,7 @@ TOOLS: List[Dict[str, Any]] = [
         "outputSchema": {
             "type": "object",
             "properties": {
+                "observedAt": _OBSERVED_AT_SCHEMA,
                 "groupId": {"type": "string"},
                 "artifactId": {"type": "string"},
                 "version": {"type": "string"},
@@ -18447,6 +18541,7 @@ TOOLS: List[Dict[str, Any]] = [
         "outputSchema": {
             "type": "object",
             "properties": {
+                "observedAt": _OBSERVED_AT_SCHEMA,
                 "buildSystem": {"type": "string"},
                 "strategy": {"type": "string"},
                 "conflicts": {
@@ -18588,6 +18683,7 @@ TOOLS: List[Dict[str, Any]] = [
         "outputSchema": {
             "type": "object",
             "properties": {
+                "observedAt": _OBSERVED_AT_SCHEMA,
                 "results": {
                     "type": "array",
                     "items": {
@@ -18640,11 +18736,13 @@ TOOLS: List[Dict[str, Any]] = [
         "outputSchema": {
             "type": "object",
             "properties": {
+                "observedAt": _OBSERVED_AT_SCHEMA,
                 "results": {
                     "type": "array",
                     "items": {
                         "type": "object",
                         "properties": {
+                            "observedAt": _OBSERVED_AT_SCHEMA,
                             "groupId": {"type": "string"},
                             "artifactId": {"type": "string"},
                             "versionCount": {"type": "integer"},
@@ -18726,6 +18824,7 @@ TOOLS: List[Dict[str, Any]] = [
         "outputSchema": {
             "type": "object",
             "properties": {
+                "observedAt": _OBSERVED_AT_SCHEMA,
                 "results": {"type": "array", "items": _LICENSE_RESULT_SCHEMA},
             },
             "required": ["results"],
@@ -18769,6 +18868,7 @@ TOOLS: List[Dict[str, Any]] = [
         "outputSchema": {
             "type": "object",
             "properties": {
+                "observedAt": _OBSERVED_AT_SCHEMA,
                 "policy": {"type": "object"},
                 "summary": {
                     "type": "object",
@@ -18833,6 +18933,7 @@ TOOLS: List[Dict[str, Any]] = [
         "outputSchema": {
             "type": "object",
             "properties": {
+                "observedAt": _OBSERVED_AT_SCHEMA,
                 "results": {
                     "type": "array",
                     "items": {
@@ -18872,6 +18973,7 @@ TOOLS: List[Dict[str, Any]] = [
         "outputSchema": {
             "type": "object",
             "properties": {
+                "observedAt": _OBSERVED_AT_SCHEMA,
                 "buildSystem": {"type": "string"},
                 "onlyIssues": {"type": "boolean"},
                 "capabilityUnavailable": {"type": "string"},
@@ -18880,6 +18982,7 @@ TOOLS: List[Dict[str, Any]] = [
                     "items": {
                         "type": "object",
                         "properties": {
+                            "observedAt": _OBSERVED_AT_SCHEMA,
                             "groupId": {"type": "string"},
                             "artifactId": {"type": "string"},
                             "currentVersion": {"type": "string"},
@@ -19128,11 +19231,13 @@ TOOLS: List[Dict[str, Any]] = [
         "outputSchema": {
             "type": "object",
             "properties": {
+                "observedAt": _OBSERVED_AT_SCHEMA,
                 "results": {
                     "type": "array",
                     "items": {
                         "type": "object",
                         "properties": {
+                            "observedAt": _OBSERVED_AT_SCHEMA,
                             "product": {"type": "string"},
                             "requestedVersion": {"type": "string"},
                             "cycle": {"type": "string"},
@@ -19232,6 +19337,7 @@ TOOLS: List[Dict[str, Any]] = [
         "outputSchema": {
             "type": "object",
             "properties": {
+                "observedAt": _OBSERVED_AT_SCHEMA,
                 "graphSource": {"type": "string", "enum": ["gradle", "pom"]},
                 "advisory": {
                     "type": "string",
@@ -19363,6 +19469,7 @@ TOOLS: List[Dict[str, Any]] = [
         "outputSchema": {
             "type": "object",
             "properties": {
+                "observedAt": _OBSERVED_AT_SCHEMA,
                 "groupId": {"type": "string"},
                 "artifactId": {"type": "string"},
                 "version": {"type": "string"},

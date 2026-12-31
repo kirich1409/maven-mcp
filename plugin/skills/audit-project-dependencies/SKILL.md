@@ -16,6 +16,8 @@ in a single tool call instead of chaining `/scan-project-dependencies` +
 `/compare-dependency-versions` + `/dependency-vulnerabilities` + `/dependency-license` by
 hand.
 
+If `observedAt` is present, report the cached observation time. Use the row time when available. Do not describe a cached result as a fresh check.
+
 ## Steps
 
 1. Call **`audit_project_dependencies`** with:

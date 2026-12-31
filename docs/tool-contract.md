@@ -16,6 +16,10 @@ An invalid call returns JSON-RPC error `-32602`. The message names the first fai
 
 A missing field was not computed. `capabilityUnavailable`, `partial: true`, and `existenceStatus: unknown` mean the check stopped short. The model does not treat that result as clean, and does not treat an empty list beside those fields as "nothing found". `repositoryErrors` and `warnings`, when present, stay in the report. `resolvedFrom.viaPublicFallback: true` identifies the automatic inquiry described below.
 
+### Cached answers
+
+`observedAt` is the UTC timestamp of the oldest disk-cache entry used for this answer. A cached result keeps its original status, including `exists` or `absent`. Live-only answers omit the field. Version, comparison, health, license and audit rows can also carry individual times. The enclosing timestamp covers the entire request, including inputs to summaries. A live row in a mixed response does not inherit another row's timestamp. The live probes in `verify_coordinates` and requests with authorization bypass the disk cache.
+
 ## Version lookup
 
 ### Source and build route
