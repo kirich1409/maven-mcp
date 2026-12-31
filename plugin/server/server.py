@@ -13482,7 +13482,10 @@ def _maven_dependencies(sections: Dict[str, str]) -> List[Dict]:
 
 
 def _parse_maven_modules(content: str) -> List[str]:
-    sections = _maven_project_sections(content)
+    return _maven_modules(_maven_project_sections(content))
+
+
+def _maven_modules(sections: Dict[str, str]) -> List[str]:
     return [
         body.strip() for name, body in _maven_children(sections.get("modules", ""))
         if name == "module" and body.strip()
@@ -14359,21 +14362,88 @@ def _detect_build_system(project_root: str) -> str:
     return "unknown"
 
 
-def _scan_maven_recursive(
-    module_path: str,
+def _maven_reactor_poms(
+    project_root: str, issues: List[Dict]
+) -> Dict[str, Dict[str, str]]:
+    """Read each canonical reactor POM once, retaining successful siblings."""
+    root = Path(project_root).resolve()
+    modules: Dict[str, Dict[str, str]] = {}
+    depths: Dict[str, int] = {}
+    active: Set[str] = set()
+    deferred: Set[str] = set()
+    reported: Set[Tuple[str, str]] = set()
+
+    def report(path: str, reason: str) -> None:
+        if (path, reason) not in reported:
+            issues.append({"path": path, "reason": reason})
+            reported.add((path, reason))
+
+    def visit(path: Path, depth: int) -> None:
+        # Report the declaration when a symlink points outside the project.
+        # Never disclose the absolute target or follow it to read a POM.
+        display = Path(os.path.relpath(path, root)).as_posix()
+        try:
+            pom = path.resolve()
+        except (OSError, RuntimeError, ValueError):
+            report(display, "Cannot resolve module path.")
+            return
+        if not pom.is_relative_to(root):
+            report(display, "Module path leaves the project root.")
+            return
+        relative = pom.relative_to(root).as_posix()
+        if relative in active:
+            report(relative, "Cycle in Maven module declarations.")
+            return
+        previous = depths.get(relative)
+        if previous is not None and previous <= depth:
+            return
+        if depth > MAX_MODULE_DEPTH:
+            deferred.add(relative)
+            return
+        depths[relative] = depth
+        if previous is None:
+            content = _read_pom_file(pom)
+            if content is None:
+                report(relative, "Missing or unreadable module POM.")
+                return
+            if not content.strip():
+                report(relative, "Empty module POM.")
+                return
+            sections = _maven_project_sections(content)
+            if not sections and not _maven_children(_strip_xml_comments(content)):
+                report(relative, "Cannot parse module POM.")
+                return
+            modules[relative] = sections
+        elif relative not in modules:
+            return  # A previous read failed.
+
+        # A shorter route can expose children beyond the earlier depth cap.
+        # Follow the cached declarations without adding the module twice.
+        active.add(relative)
+        for sub in _maven_modules(modules[relative]):
+            child = Path(sub)
+            if child.anchor:
+                report(relative, "Skipped an absolute module path.")
+                continue
+            if child.name != "pom.xml":
+                child /= "pom.xml"
+            visit(pom.parent / child, depth + 1)
+        active.remove(relative)
+
+    visit(root / "pom.xml", 0)
+    for relative in sorted(deferred.difference(depths)):
+        report(relative, f"Module depth limit ({MAX_MODULE_DEPTH}) reached.")
+    return modules
+
+
+def _scan_maven_module(
+    sections: Dict[str, str],
     label: Optional[str],
     acc: List[Dict],
-    depth: int,
-    managed_pins: Optional[List[Dict]] = None,
-    issues: Optional[List[Dict]] = None,
+    managed_pins: List[Dict],
+    issues: List[Dict],
 ) -> None:
-    pom_path = os.path.join(module_path, "pom.xml")
-    if not os.path.exists(pom_path):
-        return
-    with open(pom_path, "r", encoding="utf-8", errors="replace") as f:
-        content = f.read()
-    sections = _maven_project_sections(content)
-    if issues is not None and sections.get("profiles", "").strip():
+    if sections.get("profiles", "").strip():
         issues.append({
             "path": f"{label}/pom.xml" if label else "pom.xml",
             "reason": "Profile activation was not evaluated. Profile declarations were skipped.",
@@ -14398,21 +14468,13 @@ def _scan_maven_recursive(
                 "source": {"kind": "module-direct", "file": "pom.xml", "module": label},
                 "usages": [{"module": label, "configuration": "import"}],
             })
-        elif not entry["isImportBom"] and entry.get("version") and managed_pins is not None:
+        elif not entry["isImportBom"] and entry.get("version"):
             managed_pins.append({
                 "groupId": entry["groupId"],
                 "artifactId": entry["artifactId"],
                 "version": entry["version"],
                 "module": label,
             })
-    if depth >= MAX_MODULE_DEPTH:
-        return
-    for sub in _parse_maven_modules(content):
-        child_path = os.path.join(module_path, sub)
-        child_label = sub if label is None else f"{label}/{sub}"
-        _scan_maven_recursive(
-            child_path, child_label, acc, depth + 1, managed_pins, issues
-        )
 
 
 def _module_path_to_dir(project_root: str, module_path: str) -> str:
@@ -16081,9 +16143,9 @@ def scan_project(project_root: str) -> Dict:
         return result
 
     elif build_system == "maven":
-        _scan_maven_recursive(
-            project_root, None, dependencies, 0, managed_pins, maven_issues
-        )
+        for path, sections in _maven_reactor_poms(project_root, maven_issues).items():
+            label = os.path.dirname(path) or None
+            _scan_maven_module(sections, label, dependencies, managed_pins, maven_issues)
 
     result = {
         "buildSystem": build_system,

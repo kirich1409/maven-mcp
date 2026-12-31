@@ -71,6 +71,8 @@ Returns `buildSystem`, `dependencies[]` (`groupId`, `artifactId`, `version`, whe
 
 Maven scan and audit read application dependencies from `project/dependencies`. Plugin and plugin-management classpaths are outside that inventory. The scanner skips declarations inside profiles because it cannot determine the active profile set for a specific Maven invocation. When a POM contains profiles, both tools return `partial: true` and `mavenIssues[]`. Each issue gives a project-relative `path` and a `reason`. These diagnostics survive `onlyIssues` filtering.
 
+The reactor walk follows project-level module declarations inside the project root. It ignores commented declarations and visits each canonical POM once. A missing, unreadable or empty POM, a cycle, an out-of-project path or an omitted child beyond five levels also sets `partial: true` and adds a `mavenIssues` entry. A leaf at the limit is complete. A skipped module contributes no rows. The audit summary covers only the dependencies that were scanned.
+
 ### `audit_project_dependencies`
 
 Goal: one report on the dependencies the project already has. Available updates are part of that report. The vulnerability, license, and health facts are about the pinned version, not about a version the server picked.
