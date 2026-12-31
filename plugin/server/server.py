@@ -2129,6 +2129,30 @@ def _repos_for(
     return _finalize_repo_entries(_dedup_repos(entries), ctx)
 
 
+def _metadata_versions(xml: str) -> List[str]:
+    """Consume the entire listing so a broken entry cannot turn into a miss."""
+    tag = re.compile(r"</?versions(?=[\s/>])")
+    start = tag.search(xml)
+    if not start:
+        return []
+    listing = re.compile(r"<versions\s*(?:/>|>(.*?)</versions\s*>)", re.DOTALL).match(
+        xml, start.start(),
+    )
+    if not listing or tag.search(xml, listing.end()):
+        raise ValueError("invalid version listing")
+    body = (listing[1] or "").strip()
+    entry = re.compile(r"<version\s*>([^<]+)</version\s*>\s*")
+    versions = []
+    pos = 0
+    while pos < len(body):
+        match = entry.match(body, pos)
+        if not match or not match[1].strip():
+            raise ValueError("invalid version entry")
+        versions.append(match[1].strip())
+        pos = match.end()
+    return versions
+
+
 def _parse_metadata_xml(xml: str, group_id: str, artifact_id: str) -> Dict[str, Any]:
     xml = _strip_xml_comments(xml).strip("\ufeff \r\n\t")
     if xml.startswith("<?xml"):
@@ -2143,14 +2167,17 @@ def _parse_metadata_xml(xml: str, group_id: str, artifact_id: str) -> Dict[str, 
             raise ValueError("invalid Maven metadata")
     elif not xml.endswith("</metadata>"):
         raise ValueError("incomplete Maven metadata")
-    listing = re.search(r"<versions>([\s\S]*?)</versions>", xml)
-    if not listing and "<versions>" in xml:
-        raise ValueError("incomplete version listing")
-    versions = re.findall(r"<version>([^<]+)</version>", listing.group(1)) if listing else []
+    # Some repositories omit the coordinate. If supplied, every declaration
+    # must agree with the URL before we trust even an empty listing.
+    for tag in re.finditer(r"<(groupId|artifactId)(?=[\s/>])", xml):
+        expected = group_id if tag[1] == "groupId" else artifact_id
+        value = re.compile(rf"\s*>([^<]+)</{tag[1]}\s*>").match(xml, tag.end())
+        if not value or value[1].strip() != expected:
+            raise ValueError("invalid Maven metadata coordinate")
     return {
         "groupId": group_id,
         "artifactId": artifact_id,
-        "versions": [v.strip() for v in versions if v.strip()],
+        "versions": _metadata_versions(xml),
         "latest": (_extract_tag(xml, "latest") or "").strip() or None,
         "release": (_extract_tag(xml, "release") or "").strip() or None,
         "lastUpdated": (_extract_tag(xml, "lastUpdated") or "").strip() or None,
@@ -13903,6 +13930,7 @@ def _dedup_repos(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 _REPO_HEADER = re.compile(
     r"""["']|\b(exclusiveContent|mavenCentral|google|gradlePluginPortal|mavenLocal|maven)\s*([({])"""
 )
+_SHORTHAND_TRAILING_BLOCK = re.compile(r"\s*\)\s*\{")
 _MAVEN_CALL_URL = re.compile(
     r"""\s*(?:url\s*=\s*)?(?:uri\s*\(\s*)?["']([^"']+)["']\s*\)(?:\s*\))?\s*"""
 )
@@ -13935,6 +13963,11 @@ def _parse_gradle_repos(block_body: str) -> List[Dict[str, str]]:
             body = ""
             if opening == "{":
                 body, pos = _scan_balanced(content, pos - 1)
+            elif header in shorthands:
+                # Kotlin also allows mavenCentral() { content { ... } }.
+                trailing = _SHORTHAND_TRAILING_BLOCK.match(content, pos)
+                if trailing:
+                    body, pos = _scan_balanced(content, trailing.end() - 1)
             if header == "exclusiveContent":
                 # A forRepository contains a declaration, never another
                 # exclusiveContent. Bound recursion even on malformed input.

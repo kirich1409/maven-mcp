@@ -197,6 +197,49 @@ class InquiryAndBuildRouteTest(unittest.TestCase):
         self.assertTrue(out["connectable"])
         self.assertEqual(out["connectsThrough"], PRIVATE)
 
+    def test_conflicting_declarations_cannot_supply_a_version_or_build_route(self):
+        project = self._project(f'maven("{PRIVATE}")')
+        good = CENTRAL_DOCUMENT.replace(
+            b"<metadata>",
+            b'<metadata modelVersion="1.1.0"><!-- <artifactId>other</artifactId> -->'
+            b"<groupId> org.example </groupId><artifactId>widget</artifactId>",
+        )
+        for declaration in (
+            b"<groupId>wrong.group</groupId>",
+            b"<artifactId>wrong-artifact</artifactId>",
+            b"<artifactId>widget</artifactId><artifactId>other</artifactId>",
+            b"<groupId/>",
+        ):
+            with self.subTest(declaration=declaration):
+                wrong = PRIVATE_DOCUMENT.replace(b"<metadata>", b"<metadata>" + declaration)
+                out = self._lookup(project, [(200, wrong), (200, good)])
+                self.assertEqual(out["allVersionsCount"], 3)
+                self.assertEqual([p["repository"] for p in out["published"]], [CENTRAL])
+                self.assertEqual(out["source"], {"repository": CENTRAL, "alsoFoundIn": []})
+                self.assertFalse(out["connectable"])
+                self.assertNotIn("connectsThrough", out)
+                self.assertEqual(out["repositoryErrors"][0]["url"], PRIVATE)
+                self.assertEqual(out["repositoryErrors"][0]["status"], 200)
+
+    def test_invalid_metadata_cannot_establish_presence_or_absence(self):
+        project = self._project(f'maven("{PRIVATE}")')
+        for body in (
+            b"<groupId>other</groupId><versions><version>1.0</version></versions>",
+            b"<artifactId>other</artifactId><versions/>",
+            b"<versions><version>1.0</version><version>2.0</versions>",
+            b"<versions><version/></versions>",
+            b"<versions/><versions><version>1.0</version></versions>",
+        ):
+            with self.subTest(body=body):
+                out = self._lookup(
+                    project, [(200, b"<metadata>" + body + b"</metadata>"), http_error(CENTRAL, 404)],
+                    "check_version_exists", version="1.0",
+                )
+                self.assertEqual(out["existenceStatus"], "unknown")
+                self.assertNotIn("exists", out)
+                self.assertNotIn("source", out)
+                self.assertEqual(out["repositoryErrors"][0]["url"], PRIVATE)
+
     def test_public_hit_survives_declared_miss_or_failure_without_inventing_a_route(self):
         for code in (404, 401):
             with self.subTest(code=code):
@@ -216,6 +259,7 @@ class InquiryAndBuildRouteTest(unittest.TestCase):
         for project in (
             {},
             self._project('mavenCentral { content { includeGroup("other") } }'),
+            self._project('mavenCentral() { content { includeGroup("other") } }'),
             self._project(f'maven("{CENTRAL}/") {{ content {{ includeGroup("other") }} }}'),
             self._project('/* mavenCentral() */ mavenLocal()'),
             {"pom.xml": f"<project><!-- <repositories><repository><url>{CENTRAL}</url>"
