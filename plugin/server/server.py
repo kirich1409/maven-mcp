@@ -2061,7 +2061,7 @@ class ResolutionContext:
         self.offline = offline
         self.repository_base = repository_base
         self.mirrors = list(mirrors) if mirrors else []
-        # Shared wall clock for audits and opt-in fix verification. None
+        # Shared wall clock for tools that query OSV. None
         # leaves the ordinary HTTP_TIMEOUT retry cycle in place.
         self.tool_deadline = tool_deadline
         # A context belongs to a single tool call. Batch and graph workers
@@ -2115,8 +2115,10 @@ def _repository_context(project_path: str) -> ResolutionContext:
     )
 
 
-def build_resolution_context(args: Dict) -> ResolutionContext:
+def build_resolution_context(args: Dict, *, deadline: Optional[float] = None) -> ResolutionContext:
     ctx = _repository_context(args.get("projectPath") or os.getcwd())
+    # Discovery can fetch several parent POMs before the first tool probe.
+    ctx.tool_deadline = deadline
     ctx.scoped_repos = discover_repositories(ctx.project_path, ctx)
     return ctx
 
@@ -2782,6 +2784,10 @@ def fetch_pom(
     skip_failed_metadata: bool = False,
     on_failure: Optional[Callable[[Optional[int]], None]] = None,
 ) -> Optional[str]:
+    # Optional audit enrichments (notably licenses) share the same deadline
+    # even when a caller has no tighter bound for this particular POM.
+    if deadline_monotonic is None and ctx.tool_deadline is not None:
+        deadline_monotonic = time.monotonic() + (ctx.tool_deadline - _now())
     repos = _repos_for(group_id, artifact_id, ctx)
     for entry in repos:
         # One shared monotonic bound for every repository. Do not split the
@@ -5838,9 +5844,11 @@ def get_vulnerability_paths(
     Never raises for a missing POM or an OSV failure — degrades like the
     underlying calls (``partial`` / ``capabilityUnavailable``).
     """
+    deadline = ctx.tool_deadline if ctx is not None else None
+    if deadline is None:
+        deadline = _now() + TOOL_DEADLINE
     if ctx is None:
-        ctx = build_resolution_context({})
-    deadline = _now() + TOOL_DEADLINE
+        ctx = build_resolution_context({}, deadline=deadline)
     fetched = resolve_pom_graph(
         group_id, artifact_id, version, ctx, deadline=deadline,
     )
@@ -7560,7 +7568,7 @@ def _fetch_pom_closure_sides(
         return _fetch_pom_closure_graph((upgrade["groupId"], upgrade["artifactId"], version), ctx)
 
     versions = [upgrade["fromVersion"], upgrade["toVersion"]]
-    rows, _ = _map_parallel(versions, fetch, deadline=_now() + TOOL_DEADLINE)
+    rows, _ = _map_parallel(versions, fetch, deadline=ctx.tool_deadline)
     return _pom_closure_side(rows[0]), _pom_closure_side(rows[1])
 
 
@@ -8458,14 +8466,17 @@ def compare_upgrade_closure(args: Dict) -> Dict[str, Any]:
     requests: Optional[List[Dict[str, Any]]] = None
     before, after = None, None
     ctx: Optional[ResolutionContext] = None
+    deadline = _now() + TOOL_DEADLINE
     if libraries and not identity:
         if graph_source == "gradle":
             fetched = _gradle_closure_trees(project_path, libraries, substitution)
+            # The wrapper runs under its own process timeout.
+            deadline = _now() + TOOL_DEADLINE
             before, after = fetched["before"], fetched["after"]
             requests = list(fetched.get("requests") or [])
             launched_gradle = bool(fetched.get("launched"))
         else:
-            ctx = build_resolution_context({"projectPath": project_path})
+            ctx = build_resolution_context({"projectPath": project_path}, deadline=deadline)
             before, after = _fetch_pom_closure_sides(libraries[0], ctx)
         if not before["ok"] or not after["ok"]:
             error, capability = _graph_failure_fields(before, after)
@@ -8480,16 +8491,11 @@ def compare_upgrade_closure(args: Dict) -> Dict[str, Any]:
                     target.update(_gradle_resolution_fields(target, after))
             groups.append(_UpgradeGraphs(targets, before, after, graph_source == "gradle"))
 
-    # The wrapper has a separate process timeout. After that, share one
-    # network budget across every marker, graph walk, OSV and license check.
-    deadline = None
     if markers:
-        deadline = _now() + TOOL_DEADLINE
         # A POM comparison accepts just one upgrade, so a marker can only
         # share this request with Gradle libraries (which read no POMs).
         try:
-            ctx = build_resolution_context({"projectPath": project_path})
-            ctx.tool_deadline = deadline
+            ctx = build_resolution_context({"projectPath": project_path}, deadline=deadline)
         except Exception:
             ctx = None
         groups.extend(_plugin_upgrade_graphs(markers, ctx, deadline, identity))
@@ -8521,10 +8527,7 @@ def compare_upgrade_closure(args: Dict) -> Dict[str, Any]:
             for row in upgrades_out if not row.get("error")
         ]
         selected = _select_delta_gavs(compared, diff)
-        if deadline is None:
-            records = query_osv_batch(selected["gavs"])
-        else:
-            records = query_osv_batch(selected["gavs"], deadline=deadline)
+        records = query_osv_batch(selected["gavs"], deadline=deadline)
         classified = _classify_vuln_delta(compared, diff, records)
         checked = iter(classified["targets"])
         targets = [row if row.get("error") else next(checked) for row in upgrades_out]
@@ -10067,14 +10070,14 @@ def resolve_dependency_license(
         if guess:
             # Prefer a cheap existence check before fetching full repo metadata,
             # matching get_dependency_health's guess path cost profile.
-            cached = gh_fetch_repo(guess["owner"], guess["repo"])
+            cached = gh_fetch_repo(guess["owner"], guess["repo"], deadline=ctx.tool_deadline)
             if cached:
                 gh_repo = guess
                 spdx = (cached.get("license") or {}).get("spdx_id")
                 if spdx and spdx != "NOASSERTION":
                     github_spdx = spdx
     if gh_repo and github_spdx is None:
-        repo_meta = gh_fetch_repo(gh_repo["owner"], gh_repo["repo"])
+        repo_meta = gh_fetch_repo(gh_repo["owner"], gh_repo["repo"], deadline=ctx.tool_deadline)
         if repo_meta:
             spdx = (repo_meta.get("license") or {}).get("spdx_id")
             if spdx and spdx != "NOASSERTION":
@@ -10841,6 +10844,7 @@ def scm_host(url: str) -> str:
 
 def _gh_get(
     path: str, *, on_failure: Optional[Callable[[Optional[int]], None]] = None,
+    deadline: Optional[float] = None,
 ) -> Optional[Any]:
     if _external_capability("github"):
         return None
@@ -10849,8 +10853,11 @@ def _gh_get(
     url = f"{_github_api_base()}{path}"
     status = None
     try:
+        timeout, bound = _external_request_limits(deadline)
+        if timeout <= 0:
+            return None
         status, body = http_get(
-            url, _github_headers(), timeout=HTTP_TIMEOUT_EXTERNAL
+            url, _github_headers(), timeout=timeout, deadline_monotonic=bound,
         )
         if status == 200:
             data = json.loads(body)
@@ -10882,8 +10889,8 @@ def gh_repo_exists(
     return status == 200
 
 
-def gh_fetch_repo(owner: str, repo: str) -> Optional[Dict]:
-    return _gh_get(f"/repos/{owner}/{repo}")
+def gh_fetch_repo(owner: str, repo: str, *, deadline: Optional[float] = None) -> Optional[Dict]:
+    return _gh_get(f"/repos/{owner}/{repo}", deadline=deadline)
 
 
 def gh_fetch_releases(owner: str, repo: str) -> List[Dict]:
@@ -14308,9 +14315,12 @@ def _fetch_published_parent_pom(
     if not group_id or not artifact_id or not version or version.startswith("${"):
         return None
     for entry in _repos_for(group_id, artifact_id, ctx):
+        timeout, bound = _external_request_limits(ctx.tool_deadline)
+        if timeout <= 0:
+            break
         url = _pom_url(entry["url"], group_id, artifact_id, version)
         try:
-            status, body = _repo_http_get(entry, url, timeout=HTTP_TIMEOUT_EXTERNAL)
+            status, body = _repo_http_get(entry, url, timeout=timeout, deadline_monotonic=bound)
         except Exception:
             continue
         if status == 200 and body:
@@ -14527,6 +14537,13 @@ def _gradle_included_module_repos(project_root: str, settings_content: str) -> L
     return entries
 
 
+def _has_gradle_build_files(project_root: str) -> bool:
+    return any(
+        os.path.exists(os.path.join(project_root, name))
+        for name in GRADLE_BUILD_FILES + GRADLE_SETTINGS_FILES
+    )
+
+
 def discover_repositories(
     project_root: str, ctx: Optional[ResolutionContext] = None,
 ) -> Dict[str, List[Dict[str, str]]]:
@@ -14538,12 +14555,7 @@ def discover_repositories(
     Gradle module repositories participate under PREFER_PROJECT."""
     result: Dict[str, List[Dict[str, str]]] = {"dependency": [], "plugin": []}
 
-    gradle_files = GRADLE_BUILD_FILES + GRADLE_SETTINGS_FILES
-    gradle_present = any(
-        os.path.exists(os.path.join(project_root, f)) for f in gradle_files
-    )
-
-    if gradle_present:
+    if _has_gradle_build_files(project_root):
         plugin_entries: List[Dict[str, str]] = []
         # Split by declaration site so repositoriesMode (#318) can decide which
         # side wins instead of always unioning both into one dependency list.
@@ -14632,9 +14644,8 @@ def discover_repositories(
 
 
 def _detect_build_system(project_root: str) -> str:
-    for f in GRADLE_BUILD_FILES + GRADLE_SETTINGS_FILES:
-        if os.path.exists(os.path.join(project_root, f)):
-            return "gradle"
+    if _has_gradle_build_files(project_root):
+        return "gradle"
     if os.path.exists(os.path.join(project_root, "gradle", "libs.versions.toml")):
         return "gradle"
     if os.path.exists(os.path.join(project_root, "pom.xml")):
@@ -14751,7 +14762,10 @@ class _MavenManagement:
         self.root = Path(project_root).resolve()
         self.ctx = ctx
         self.issues = issues
-        self.deadline = time.monotonic() + TOOL_DEADLINE
+        remaining = TOOL_DEADLINE
+        if ctx is not None and ctx.tool_deadline is not None:
+            remaining = ctx.tool_deadline - _now()
+        self.deadline = time.monotonic() + remaining
         self.files = {path: _maven_pom(sections, path) for path, sections in modules.items()}
         self.reactor: Dict[Tuple[str, str, str], Optional[_MavenPom]] = {}
         self.external: Dict[Tuple[str, str, str], Optional[_MavenPom]] = {}
@@ -16950,7 +16964,7 @@ def handle_get_transitive_graph(args: Dict) -> Any:
 @_with_observed_at
 def handle_get_vulnerability_paths(args: Dict) -> Any:
     """MCP handler for ``get_vulnerability_paths`` (#413)."""
-    ctx = build_resolution_context(args)
+    ctx = build_resolution_context(args, deadline=_now() + TOOL_DEADLINE)
     return get_vulnerability_paths(
         args["groupId"], args["artifactId"], args["version"], ctx,
     )
@@ -17055,7 +17069,8 @@ def _verify_safe_upgrades(
 @_with_observed_at
 def handle_get_dependency_vulnerabilities(args: Dict) -> Any:
     original_deps = args["dependencies"]
-    deadline = _now() + TOOL_DEADLINE if args.get("verifySafeUpgrade") is True else None
+    deadline = _now() + TOOL_DEADLINE
+    verify_upgrade = args.get("verifySafeUpgrade") is True
     # Keep direct callers within the same network fan-out cap as tools/call.
     if len(original_deps) > MAX_VULN_DEPENDENCIES:
         original_deps = original_deps[:MAX_VULN_DEPENDENCIES]
@@ -17072,10 +17087,9 @@ def handle_get_dependency_vulnerabilities(args: Dict) -> Any:
         for dep in original_deps
     )
     ctx: Optional["ResolutionContext"] = None
-    if has_marker or deadline is not None:
+    if has_marker or verify_upgrade:
         try:
-            ctx = build_resolution_context(args)
-            ctx.tool_deadline = deadline
+            ctx = build_resolution_context(args, deadline=deadline)
         except Exception:
             ctx = None
 
@@ -17095,7 +17109,7 @@ def handle_get_dependency_vulnerabilities(args: Dict) -> Any:
             capability = entry["capabilityUnavailable"]
         results.append(entry)
     out: Dict[str, Any] = {"results": results}
-    if deadline is not None:
+    if verify_upgrade:
         _verify_safe_upgrades(results, ctx, deadline)
     if capability or any(row.get("safeUpgrade", {}).get("verification") == "incomplete" for row in results):
         out["partial"] = True
@@ -17585,20 +17599,16 @@ def handle_audit_project_dependencies(args: Dict) -> Any:
         include_licenses = False
     only_issues = bool(args.get("onlyIssues", False))
 
-    ctx = build_resolution_context(args)
-    # #402: one wall-clock budget for the WHOLE tool invocation, shared across
-    # every fan-out phase below (metadata, vulnerabilities, licenses) — not a
-    # separate budget per phase, since a project large enough to blow through
-    # TOOL_DEADLINE in one phase would otherwise just move the same risk to
-    # the next. Keep skipped checks visible even in a filtered report.
+    # Maven can fetch parent POMs during discovery and BOMs during the scan.
+    # Share one budget with metadata, vulnerabilities and license probes.
+    deadline = None if _has_gradle_build_files(project_path) else _now() + TOOL_DEADLINE
+    ctx = build_resolution_context(args, deadline=deadline)
     deadline_hit = False
     scan = scan_project(project_path, ctx=ctx)
-    # Start the budget after the scan: the Gradle resolve alone can take longer
-    # than TOOL_DEADLINE and would leave the fan-out phases no time at all.
-    # fetch_metadata reads tool_deadline so one silent repository cannot spend
-    # the whole budget before the next declared repository is queried (#41).
-    deadline = _now() + TOOL_DEADLINE
-    ctx.tool_deadline = deadline
+    if deadline is None or scan.get("buildSystem") == "gradle":
+        # The wrapper has a separate process timeout and can take longer.
+        deadline = _now() + TOOL_DEADLINE
+        ctx.tool_deadline = deadline
     resolution_failed = (
         scan.get("buildSystem") == "gradle" and scan.get("resolvedBy") != "gradle"
     )
@@ -17824,7 +17834,9 @@ def handle_audit_project_dependencies(args: Dict) -> Any:
                 unique_license_items.append((a["groupId"], a["artifactId"], ver))
 
         @_with_observed_at
-        def _fetch_one_license(item: Tuple[str, str, str]) -> Dict[str, Any]:
+        def _fetch_one_license(item: Tuple[str, str, str]) -> Optional[Dict[str, Any]]:
+            if _now() >= deadline:
+                return None
             gid, aid, ver = item
             try:
                 return resolve_dependency_license(gid, aid, ver, ctx)
@@ -17844,6 +17856,7 @@ def handle_audit_project_dependencies(args: Dict) -> Any:
             unique_license_keys, unique_license_items, fetched_licenses
         ):
             if result is None:
+                deadline_hit = True
                 result = _license_result(
                     gid, aid, ver, None, None, None, "unknown", None,
                     error=f"skipped: exceeded the {TOOL_DEADLINE}s tool deadline",

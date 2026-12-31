@@ -333,7 +333,7 @@ class GradleClosureMockTest(unittest.TestCase):
             calls["detect"] += 1
             return real_detect(path)
 
-        def fetch(group_id, artifact_id, version, ctx=None):
+        def fetch(group_id, artifact_id, version, ctx=None, *, deadline=None, node_limit=None):
             return {
                 "ok": True,
                 "nodes": [{
@@ -487,7 +487,7 @@ class GradleClosureMockTest(unittest.TestCase):
             version = "4.9.3" if payload.get("phase") == "before" else "5.0.0"
             return _lib_tree(version), "", 0
 
-        def osv(deps):
+        def osv(deps, deadline=None):
             rows = _clean_osv(deps)
             self.assertIn("5.0.0", [row["version"] for row in rows])
             for row in rows:
