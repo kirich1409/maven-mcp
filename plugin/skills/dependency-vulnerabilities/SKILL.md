@@ -26,6 +26,10 @@ scan.
      coordinate like `{id}:{id}.gradle.plugin` is resolved to its real implementation GAV
      before querying OSV, since OSV indexes the implementation, not the marker)
 
+   Keep each marker's original coordinates in the report. Show the actual
+   `resolvedImplementation` beside it. With `implementationStatus: "unknown"`, the
+   plugin was skipped. Never treat its empty list as evidence of no advisories.
+
 3. Present per-dependency findings: `id`, `severity`, `summary`, `fixedVersion`. Sort
    CRITICAL → HIGH → MEDIUM → LOW → unknown. Link advisories as
    `https://osv.dev/vulnerability/{id}`.
@@ -63,5 +67,5 @@ that contains the queried version on the affected entry whose `package.ecosystem
 and whose `package.name` is `groupId:artifactId`. Do not take the first ECOSYSTEM `fixed`.
 `fixed` is exclusive. `last_affected` is inclusive and is not a fix. `limit` is not a fix.
 If the containing interval has no `fixed`, omit `fixedVersion`. Do not borrow a fix from
-another line of the same package or from a different package. Note that Gradle plugin-marker
-resolution is skipped on this path.
+another line of the same package or from a different package. Omit Gradle plugin markers
+from the fallback query and report them as unverified.

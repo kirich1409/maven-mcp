@@ -105,6 +105,8 @@ The Gradle audit groups resolved usages by selected coordinate and version. `cur
 
 Each dependency carries the pin (`currentVersion`, `currentLine`, `currentStability`) and the `candidates` set from `compare_dependency_versions` for that pin. It does not carry one `latestVersion` or one `upgradeType`. Vulnerability, license, and health fields describe `currentVersion`. They do not describe a candidate. The model queries a candidate's advisories only when it is about to name that candidate, through `get_dependency_vulnerabilities`. `onlyIssues` keeps findings (a vulnerability, license signal, error or non-empty `candidates`) and incomplete requested checks. Each affected row lists `incompleteChecks` drawn from `versions`, `vulnerabilities` and `licenses`. Missing pins, partial version listings, unavailable OSV and unknown licenses leave the corresponding requested checks incomplete. A deadline before OSV sets `capabilityUnavailable: "deadline"` on skipped pins. Report any results that did arrive.
 
+For Gradle plugin markers, `currentVersion` and `candidates` stay on the marker. OSV checks the pinned `resolvedImplementation`. An unknown implementation leaves the vulnerability check incomplete, including in `onlyIssues` mode.
+
 Both response modes summarize the full scanned set. `summary.incomplete` counts rows with at least one gap. `summary.incompleteChecks` counts individual gaps. `summary.advisoriesWithoutDetails` counts findings with missing details, once per reported dependency and advisory. The same row can contribute to `vulnerable` and `incomplete`. `summary.disabledChecks` lists checks the caller excluded. With `onlyIssues: true`, `summary.withIssues` counts each retained row once and `summary.clean` counts the others. Clean covers only the requested checks. Do not add `upgradeable`, `vulnerable` and `incomplete` together because the same row can contribute to all three.
 
 ### `detect_dependency_conflicts`
@@ -145,6 +147,8 @@ The skill reads the text, cites the matching version and link, and decides wheth
 Goal: known advisories for the pinned versions the caller names. A coordinate without a version is not queried.
 
 Returns `results[]` with `version`, `vulnerabilities[]`, and `vulnerabilityCount`. An empty list is evidence of no known advisory only for a row without `capabilityUnavailable`. OSV cannot guarantee safety.
+
+A Gradle plugin marker such as `org.jetbrains.kotlin.jvm:org.jetbrains.kotlin.jvm.gradle.plugin` keeps its own name and version. With `implementationStatus: "resolved"`, `resolvedImplementation` identifies the package and version actually sent to OSV. With `implementationStatus: "unknown"`, the marker was skipped. `capabilityUnavailable` reports `plugin_marker_unresolved` or `deadline`. An empty list on such a row cannot establish that the plugin has no advisories.
 
 OSV must return exactly one result per input. Both `{}` and `{"vulns":[]}` are complete empty results. A malformed, short or oversized response sets `capabilityUnavailable: "invalid_response"` on the entire affected batch. Other batches keep their answers in input order. `offline` and `unreachable` indicate missing provider access. A row with `truncated` retains first-page findings but may have more. The top-level capability reports the first affected row. Check each row separately.
 
@@ -196,6 +200,10 @@ Goal: what changes in the resolved graph if the caller applies the named `fromVe
 
 Returns the closure diff for those pairs. The model chooses `toVersion` before this call. The result is not a safety verdict. An unverified before or after version cannot establish that an advisory appeared or was fixed.
 
+Send plugin marker coordinates and the original marker versions. The server resolves both pins. In `upgrades[]` and `targets[]`, `fromResolvedImplementation` identifies the old implementation and `resolvedImplementation` the new one. Their versions and even their package names can differ. The target's own advisories refer to the implementation. A missing endpoint leaves that comparison unknown and keeps any resolved endpoint visible.
+
+Plugins use isolated implementation POM graphs even with a Gradle wrapper. A marker-only preview reports `graphSource: "pom"`. In mixed batches Gradle compares libraries on the runtime classpath and each marker row identifies its own POM source. Transitive changes and findings from a plugin carry its ID in `pluginMarker`. Counts include independent changes on separate classpaths. One OSV and license budget covers the whole request. An unresolved row cannot erase completed comparisons or turn a partial result into `none`.
+
 ### `get_aar_sdk_requirements`
 
 Goal: SDK floors of one AAR version the caller names, compared with the application's literal `compileSdk` and `minSdk` when those are present.
@@ -227,6 +235,8 @@ Returns `results[]` with `verdict` `ok`, `review`, or `violation`, plus `reason`
 Goal: maintenance signals for the named coordinates. A passed `version` is the version inspected. When `version` is omitted, the newest bare stable is inspected so there is a POM to read. That choice is not an upgrade offer.
 
 Returns `versionCount`, `latestVersion`, `stability`, `signals[]`, GitHub activity when a repository is known, and `scorecard` when deps.dev has one. `latestVersion` here is the inspected version's newest bare stable, the same value as `get_latest_version`. The model does not use it as the pin to write when the user asked about a different version.
+
+For a plugin marker, `version` identifies the inspected marker and `latestVersion`, publication counts and provenance describe the marker. `resolvedImplementation` supplies the POM, SCM, GitHub, license and Scorecard evidence. When `implementationStatus` is `unknown`, report `healthError` and any available publication data. Missing implementation evidence cannot establish maintenance health.
 
 ### `get_dependency_license`
 

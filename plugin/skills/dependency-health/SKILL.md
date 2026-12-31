@@ -32,6 +32,12 @@ The server resolves Maven metadata (project-aware repos), discovers the GitHub r
 POM SCM / groupId heuristics, and fetches GitHub signals using `GITHUB_TOKEN` server-side
 when present — never pass the token in headers yourself.
 
+For Gradle plugin markers, pass the build's marker coordinate and marker version.
+Keep the marker's latest version and publication data separate from the health of
+`resolvedImplementation`. Its version may differ. If `implementationStatus` is
+`unknown`, report the marker's available publication data and `healthError`. Leave
+implementation health unknown. Do not guess a GitHub repository from a plugin ID.
+
 Present the tool fields as raw signals (do not invent an adopt/reject verdict):
 
 - Version: latest / stability / version count / last Maven publish / `resolvedFrom`

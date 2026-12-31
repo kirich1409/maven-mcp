@@ -27,7 +27,7 @@ Upgrading from 1.1.0? See the [2.0 migration guide](docs/migration-2.0.md) for c
 | `get_vulnerability_paths` | Shortest dependency path from a project root GAV to each transitively vulnerable node (POM graph + OSV.dev) |
 | `detect_dependency_conflicts` | Flag GAs resolved at multiple versions (Gradle: from resolved scan usages; Maven: per-root POM graphs with nearest-wins) |
 | `check_version_compatibility` | Check Spring Boot / AGP / Kotlin / javax→jakarta compatibility |
-| `get_dependency_vulnerabilities` | Check for known CVEs via OSV.dev |
+| `get_dependency_vulnerabilities` | Check pins and Gradle plugin implementations via OSV.dev, with optional verification of fix candidates |
 | `get_dependency_health` | Assess adoption-worthiness: version/stability, GitHub activity, issue dynamics, license, owner — raw signals for a verdict |
 | `get_dependency_license` | SPDX / category license intelligence for direct dependencies |
 | `check_license_compliance` | Aggregate transitive licenses from artifact POMs; flag copyleft/risky vs project policy |
@@ -36,7 +36,7 @@ Upgrading from 1.1.0? See the [2.0 migration guide](docs/migration-2.0.md) for c
 | `catalog_entry` | Generate/validate Gradle version-catalog entries (`libs.versions.toml`) with rule-correct aliases and minimal diffs |
 | `verify_coordinates` | Tri-state existence check + did-you-mean for hallucinated coordinates |
 | `get_eol_status` | End-of-life / support status for JDK (vendor-specific), Kotlin, Gradle, and Spring Boot via endoflife.date |
-| `compare_upgrade_closure` | Compare an upgrade's closure. Gradle when a wrapper exists; the POM graph is the single-upgrade path |
+| `compare_upgrade_closure` | Preview library upgrades on a Gradle classpath or one POM graph. Compare plugins on their implementation POMs |
 | `get_aar_sdk_requirements` | Read an AAR's compileSdk / minSdk floor without downloading the whole archive |
 
 ### Skills
@@ -79,7 +79,7 @@ capability through the MCP tool above:
 | `/license-compliance` | Aggregate transitive licenses vs a project license policy; flag copyleft/violations |
 | `/search-artifacts` | Search Maven Central (or Nexus/Artifactory in closed mode) by keyword |
 | `/eol-status` | Check end-of-life / support status for JDK, Kotlin, Gradle, or Spring Boot |
-| `/upgrade-closure` | Compare an upgrade closure (Gradle when a wrapper exists, otherwise one POM-graph upgrade); advisory only |
+| `/upgrade-closure` | Preview library and plugin implementation changes before editing |
 
 ### Supported build systems
 
