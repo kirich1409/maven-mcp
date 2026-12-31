@@ -8,6 +8,7 @@ the GitHub API. This script does not upload and does not write refs.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -185,11 +186,10 @@ def assert_release_build(text: str) -> None:
     build = _table(text, "build-system")
     if build is None:
         raise GuardError("build-system")
-    requires = re.search(r"(?m)^requires\s*=\s*\[([^\]]*)\]", build)
-    if requires is None:
-        raise GuardError("build-system")
-    parts = [part.strip() for part in requires.group(1).split(",") if part.strip()]
-    if parts != ['"hatchling>=1.26.3"']:
+    # This project has a fixed, two-line build configuration. In particular
+    # do not accept a local backend-path or an alternate backend entry point.
+    lines = [line.strip() for line in build.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    if sorted(lines) != ['build-backend = "hatchling.build"', 'requires = ["hatchling>=1.26.3"]']:
         raise GuardError("build-system")
     if _hatch_build_has_hook(text):
         raise GuardError("build-hook")
@@ -610,6 +610,8 @@ def evaluate(spec: GuardSpec) -> GuardOutcome:
     if not spec.check_versions_main_ok:
         return _fail("check-versions-main")
     try:
+        if project_version(spec.pyproject_text) != spec.version:
+            return _fail("pyproject-version")
         assert_release_build(spec.pyproject_text)
         checks = require_green_checks(spec.check_runs)
         klass = classify(spec.facts)
@@ -968,6 +970,24 @@ def inspect_dist(
         raise GuardError("sdist-pyproject-bytes")
 
 
+def published_files_match(body: Optional[dict], dist: Path, version: str) -> bool:
+    """Match every existing file against the inspected build, even on repair."""
+    rows = _url_rows(body)
+    if not rows or not metadata_matches(body, version):
+        return False
+    prefix = "maven_mcp-" + distribution_version(version)
+    expected = {"bdist_wheel": prefix + "-py3-none-any.whl", "sdist": prefix + ".tar.gz"}
+    for row in rows:
+        name = expected.pop(row["packagetype"], None)
+        digests = row.get("digests")
+        if not name or row.get("filename") != name or not isinstance(digests, dict):
+            return False
+        path = dist / name
+        if not path.is_file() or digests.get("sha256") != hashlib.sha256(path.read_bytes()).hexdigest():
+            return False
+    return True
+
+
 def filenames_to_upload(
     klass: str,
     dist_names: Sequence[str],
@@ -1028,6 +1048,7 @@ def poll_until_match(
     fetch: Callable[[], Tuple[int, Optional[dict]]],
     version: str,
     sleep: Callable[[int], None],
+    dist: Optional[Path] = None,
 ) -> bool:
     for delay in POLL_SLEEPS:
         sleep(delay)
@@ -1042,7 +1063,7 @@ def poll_until_match(
             file=sys.stderr,
         )
         if json_gate_matches(status, body, version):
-            return True
+            return dist is None or published_files_match(body, dist, version)
     return False
 
 
@@ -1317,6 +1338,11 @@ def cmd_upload_files(args: argparse.Namespace) -> int:
     names.extend(path.name for path in sorted(dist.glob("*.tar.gz")))
     try:
         body = _read_pypi_body(Path(args.pypi_body) if args.pypi_body else None, args.pypi_status)
+        if args.pypi_status == 200:
+            if not published_files_match(body, dist, args.version):
+                raise GuardError("pypi-files")
+        elif args.pypi_status != 404 or args.klass != "publish":
+            raise GuardError("pypi-status")
         chosen = filenames_to_upload(args.klass, names, args.pypi_status, body)
     except GuardError as exc:
         print(f"reason: {exc.reason}", file=sys.stderr)
@@ -1351,7 +1377,7 @@ def _fetch_pypi(version: str) -> Tuple[int, Optional[dict]]:
 
 
 def cmd_poll(args: argparse.Namespace) -> int:
-    matched = poll_until_match(lambda: _fetch_pypi(args.version), args.version, time.sleep)
+    matched = poll_until_match(lambda: _fetch_pypi(args.version), args.version, time.sleep, Path(args.dist))
     if not matched:
         print("reason: conflict", file=sys.stderr)
         return 1
@@ -1463,6 +1489,7 @@ def build_parser() -> argparse.ArgumentParser:
     upload = sub.add_parser("upload-files")
     upload.add_argument("--class", dest="klass", required=True)
     upload.add_argument("--dist", required=True)
+    upload.add_argument("--version", required=True)
     upload.add_argument("--pypi-status", type=int, required=True)
     upload.add_argument("--pypi-body")
 
@@ -1470,6 +1497,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     poll = sub.add_parser("poll")
     poll.add_argument("--version", required=True)
+    poll.add_argument("--dist", required=True)
 
     promote = sub.add_parser("promote")
     promote.add_argument("--repo", default=".")

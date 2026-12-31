@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 import os
@@ -123,7 +124,7 @@ def _spec(facts: rg.ClassifyFacts, **overrides: object) -> rg.GuardSpec:
         "sha_is_ancestor_of_develop": True,
         "check_versions_sha_ok": True,
         "check_versions_main_ok": True,
-        "pyproject_text": PYPROJECT,
+        "pyproject_text": PYPROJECT.replace("1.2.0", facts.version.replace("-RC", "rc")),
         "check_runs": _green_checks(),
         "facts": facts,
     }
@@ -405,6 +406,9 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(outcome.reason, "check-versions-sha")
 
     def test_build_policy_rejects_dependencies_and_other_backends(self) -> None:
+        for line in ('build-backend = "local.build"', 'build-backend = "hatchling.build"\nbackend-path = ["."]'):
+            changed = PYPROJECT.replace('build-backend = "hatchling.build"', line)
+            self.assertEqual(rg.evaluate(_spec(_facts(), pyproject_text=changed)).reason, "build-system")
         with_dep = PYPROJECT.replace("dependencies = []", 'dependencies = ["requests"]')
         outcome = rg.evaluate(_spec(_facts(), pyproject_text=with_dep))
         self.assertEqual(outcome.reason, "dependencies")
@@ -569,6 +573,7 @@ class VersionTest(unittest.TestCase):
         version = "2.0.0-RC1"
         fresh = _facts(version=version)
         self.assertEqual(rg.evaluate(_spec(fresh)).klass, "publish")
+        self.assertEqual(rg.evaluate(_spec(fresh, pyproject_text=PYPROJECT)).reason, "pyproject-version")
         self.assertFalse(rg.evaluate(_spec(fresh, github_ref="refs/heads/feature/example")).ok)
         self.assertFalse(rg.evaluate(_spec(fresh, sha_is_ancestor_of_develop=False)).ok)
         self.assertFalse(rg.evaluate(_spec(fresh, check_runs=[])).ok)
@@ -587,6 +592,39 @@ class VersionTest(unittest.TestCase):
         self.assertEqual(_class(_facts(
             version=version, pypi_status=200, pypi_body=_pypi("2.0.0rc1"),
         )), "repair-github")
+
+    def test_repair_and_poll_require_the_exact_inspected_files(self) -> None:
+        version = "2.0.0-RC1"
+        body = _pypi("2.0.0rc1")
+        with tempfile.TemporaryDirectory() as tmp, redirect_stderr(io.StringIO()):
+            dist = Path(tmp)
+            for row, suffix in zip(body["urls"], ("-py3-none-any.whl", ".tar.gz")):
+                row["filename"] = "maven_mcp-2.0.0rc1" + suffix
+                data = row["filename"].encode()
+                (dist / row["filename"]).write_bytes(data)
+                row["digests"] = {"sha256": hashlib.sha256(data).hexdigest()}
+            args = argparse.Namespace(
+                klass="repair-github", dist=tmp, pypi_status=200,
+                pypi_body=str(dist / "pypi.json"), version=version,
+            )
+            Path(args.pypi_body).write_text(json.dumps(body), encoding="utf-8")
+            self.assertEqual(rg.cmd_upload_files(args), 0)
+            self.assertTrue(rg.poll_until_match(lambda: (200, body), version, lambda _: None, dist))
+            partial = {**body, "urls": body["urls"][:1]}
+            self.assertTrue(rg.published_files_match(partial, dist, version))
+            row = body["urls"][0]
+            row["filename"] = "other.whl"
+            self.assertFalse(rg.published_files_match(partial, dist, version))
+            row["filename"] = "maven_mcp-2.0.0rc1-py3-none-any.whl"
+            row["digests"]["sha256"] = "0" * 64
+            Path(args.pypi_body).write_text(json.dumps(body), encoding="utf-8")
+            self.assertEqual(rg.cmd_upload_files(args), 1)
+            self.assertFalse(rg.poll_until_match(lambda: (200, body), version, lambda _: None, dist))
+            args.klass = "missing-file"
+            Path(args.pypi_body).write_text(json.dumps(partial), encoding="utf-8")
+            self.assertEqual(rg.cmd_upload_files(args), 1)
+            args.pypi_status = 503
+            self.assertEqual(rg.cmd_upload_files(args), 1)
 
     def test_candidate_tags_sort_before_stable(self) -> None:
         tags = [rg.TagRef(name, SHA) for name in ("v2.0.0-RC2", "v2.0.0-RC10", "v1.1.0")]
@@ -989,8 +1027,11 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertIn("needs: [guard, publish]", text)
         self.assertIn("name: pypi", text)
         self.assertIn("url: https://pypi.org/p/maven-mcp", text)
-        self.assertIn('UV_PUBLISH_TOKEN: ""', text)
-        self.assertIn("uv publish --trusted-publishing always", text)
+        self.assertNotIn("UV_PUBLISH_TOKEN:", text)
+        self.assertIn("unset UV_PUBLISH_TOKEN UV_PUBLISH_USERNAME UV_PUBLISH_PASSWORD", text)
+        self.assertIn('uv publish --trusted-publishing always "$file" "${file}.publish.attestation"', text)
+        self.assertLess(text.index("reason: missing-attestation"), text.index("uv publish --trusted-publishing"))
+        self.assertIn('run_guard poll --version "$VERSION" --dist dist', text)
         self.assertIn("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", text)
         self.assertIn("astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9", text)
         self.assertIn("enable-cache: false", text)
