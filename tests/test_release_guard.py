@@ -1159,6 +1159,81 @@ class GitAncestorTest(unittest.TestCase):
 
 
 class WorkflowContractTest(unittest.TestCase):
+    def test_guard_authenticates_only_github_reads(self) -> None:
+        workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        guard = workflow.split("\n  guard:\n")[1].split("\n  build:\n")[0]
+        self.assertIn("checks: read", guard.split("    steps:")[0])
+        self.assertEqual(workflow.count("checks:"), 1)
+        self.assertNotIn(": write", guard)
+        self.assertEqual(workflow.count("GITHUB_TOKEN:"), 2)
+
+        def step(name: str) -> str:
+            block = guard.split(f"      - name: {name}\n")[1].split("\n      - ")[0]
+            header, script = block.split("        run: |\n")
+            self.assertIn("GITHUB_TOKEN: ${{ github.token }}", header.split("        env:\n")[1])
+            return script
+
+        checks = step("Fetch check runs")
+        remote = step("Read PyPI, tag, and Release")
+        api = f"https://api.github.com/repos/{rg.REPO}"
+        responses: dict[str, tuple[int, dict[str, object]]] = {
+            f"{api}/commits/{SHA}/check-runs?per_page=100": (200, {"check_runs": _green_checks()}),
+            "https://pypi.org/pypi/maven-mcp/2.0.0/json": (404, {}),
+            f"{api}/git/ref/tags/v2.0.0": (404, {}),
+            f"{api}/releases/tags/v2.0.0": (404, {}),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Only the stub is reachable as curl, even through env -u.
+            for name in ("env", "grep", "mkdir"):
+                (root / name).symlink_to(shutil.which(name) or f"/usr/bin/{name}")
+            (root / "python3").symlink_to(sys.executable)
+            (root / "release_guard.py").write_text(
+                "import os, runpy\n"
+                "assert 'GITHUB_TOKEN' not in os.environ and 'GH_TOKEN' not in os.environ\n"
+                f"runpy.run_path({rg.__file__!r}, run_name='__main__')\n", encoding="utf-8",
+            )
+            curl = root / "curl"
+            curl.write_text("""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+url = args[-1]
+status, body = json.loads(Path("responses.json").read_text())[url]
+auth = [args[i+1] for i, a in enumerate(args) if a == "-H" and args[i+1].lower().startswith("authorization:")]
+if url.startswith("https://api.github.com/"):
+    assert auth == ["Authorization: Bearer fixture-token"]
+else:
+    assert not auth and "GITHUB_TOKEN" not in os.environ and "GH_TOKEN" not in os.environ
+Path(args[args.index("-o")+1]).write_text(json.dumps(body))
+if "-D" in args:
+    Path(args[args.index("-D")+1]).write_text("HTTP/2 200\\r\\n\\r\\n")
+if "-w" in args:
+    print(status)
+""", encoding="utf-8")
+            curl.chmod(0o700)
+            output = root / "outputs"
+            env = {"PATH": tmp, "RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(output), "SHA": SHA,
+                   "VERSION": "2.0.0", "GITHUB_TOKEN": "fixture-token", "GH_TOKEN": "unused"}
+
+            def run(script: str) -> None:
+                (root / "responses.json").write_text(json.dumps(responses), encoding="utf-8")
+                proc = subprocess.run(
+                    [shutil.which("bash") or "/bin/bash", "-c", script], cwd=tmp, env=env,
+                    capture_output=True, text=True, timeout=15, check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            run(checks)
+            self.assertEqual(rg.load_check_runs_path(root / "check-pages"), _green_checks())
+            run(remote)
+            self.assertEqual(output.read_text().splitlines(), ["pypi_status=404", "tag_sha=", "release_exists=false"])
+            responses[f"{api}/git/ref/tags/v2.0.0"] = (200, {"object": {"type": "tag", "sha": OTHER}})
+            responses[f"{api}/git/tags/{OTHER}"] = (200, {"object": {"type": "commit", "sha": SHA}})
+            responses[f"{api}/releases/tags/v2.0.0"] = (200, {"tag_name": "v2.0.0"})
+            run(remote)
+            self.assertEqual(output.read_text().splitlines()[-2:], [f"tag_sha={SHA}", "release_exists=true"])
+
     def test_release_workflow_shape(self) -> None:
         text = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
         self.assertIn("workflow_dispatch:", text)
@@ -1263,7 +1338,6 @@ class WorkflowContractTest(unittest.TestCase):
             self.assertEqual(proc.returncode == 0, rg.parse_version(version) is not None, version)
         self.assertIn("release_flags=(-F prerelease=true -f make_latest=false)", workflow)
         self.assertIn('"${release_flags[@]}"', workflow)
-        self.assertIn("GITHUB_TOKEN: ${{ github.token }}", workflow)
         self.assertEqual(workflow.count("maven-mcp/${VERSION/-RC/rc}/json"), 2)
         self.assertEqual(workflow.count("release-listed"), 2)
         self.assertLess(workflow.index("release-listed"), workflow.index("release_exists=true"))
