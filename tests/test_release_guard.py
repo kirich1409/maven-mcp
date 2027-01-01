@@ -587,10 +587,20 @@ class VersionTest(unittest.TestCase):
         self.assertTrue(rg.json_gate_matches(200, _pypi("2.0.0rc1"), version))
         for wrong in ("2.0.0", "2.0.0rc2", "2.0.0-RC1"):
             self.assertFalse(rg.json_gate_matches(200, _pypi(wrong), version))
-        self.assertEqual(_class(_facts(
+        published = _facts(
             version=version, pypi_status=200, pypi_body=_pypi("2.0.0rc1"),
             tag_object_sha=SHA, release_exists=True, sha_is_ancestor_of_main=False,
-        )), "noop")
+        )
+        self.assertEqual(_class(published), "repair-github")
+        published.version_on_main = version
+        self.assertEqual(_class(published), "conflict")
+        published.sha_is_ancestor_of_main = True
+        self.assertEqual(_class(published), "noop")
+        published.main_is_ancestor_of_sha = False
+        published.version_on_main = "2.0.0"
+        self.assertEqual(_class(published), "noop")
+        published.sha_is_ancestor_of_main = False
+        self.assertEqual(_class(published), "conflict")
         self.assertEqual(_class(_facts(
             version=version, pypi_status=200, pypi_body=_pypi("2.0.0rc1"),
             tag_object_sha=OTHER, release_exists=True,
@@ -642,12 +652,14 @@ class VersionTest(unittest.TestCase):
         ):
             self.assertEqual(rg.select_vprev(tags, lambda _s: True, target), previous)
 
-    def test_newer_candidate_blocks_only_fresh_publication_on_its_line(self) -> None:
+    def test_newer_candidate_blocks_publication_and_pending_promotion_on_its_line(self) -> None:
         tags = rg.parse_ls_remote_tags(
             f"{OTHER}\trefs/tags/v2.0.0-RC10\n{SHA}\trefs/tags/v2.0.0-RC10^{{}}\n"
             f"{OTHER}\trefs/tags/v2.0.0-RC50-test\n{OTHER}\trefs/tags/v3.0.0-RC99\n"
         )
         self.assertEqual(_class(_facts(version="2.0.0-RC2", candidate_tags=tags)), "conflict")
+        final = rg.TagRef("v2.0.0", OTHER)
+        self.assertEqual(_class(_facts(version="2.0.0-RC2", candidate_tags=[final])), "conflict")
         for version in ("2.0.0-RC11", "2.0.1-RC1", "2.0.0"):
             self.assertEqual(_class(_facts(version=version, candidate_tags=tags)), "publish")
         for name in ("v2.0.0-RC", "v2.0.0-RC09", "v2.0.0-RCstable", "v2.0.0-RC9-hotfix",
@@ -657,9 +669,19 @@ class VersionTest(unittest.TestCase):
             version="2.0.0-RC2", candidate_tags=tags, pypi_status=200,
             pypi_body=_pypi("2.0.0rc2"), tag_object_sha=SHA,
         )
-        self.assertEqual(_class(existing), "repair-github")
+        self.assertEqual(_class(existing), "conflict")
         existing.release_exists = True
+        self.assertEqual(_class(existing), "conflict")
+        existing.main_is_ancestor_of_sha = False
+        existing.sha_is_ancestor_of_main = True
         self.assertEqual(_class(existing), "noop")
+        partial = _facts(
+            version="2.0.0-RC2", pypi_status=200,
+            pypi_body=_pypi("2.0.0rc2", files=("sdist",)),
+        )
+        self.assertEqual(_class(partial), "missing-file")
+        partial.candidate_tags = tags
+        self.assertEqual(_class(partial), "conflict")
         with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1)):
             with self.assertRaisesRegex(rg.GuardError, "ls-remote"):
                 rg.remote_tags()
@@ -862,28 +884,55 @@ class WheelTest(unittest.TestCase):
 
 
 class PromoteTest(unittest.TestCase):
-    def test_candidate_repair_skips_the_target_tag_and_later_tags(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+    def test_candidate_repair_rechecks_remote_tags_before_advancing_main(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             _init_repo(repo)
-            previous = _commit(repo, "previous")
-            sha = _commit(repo, "release", body="change\n")
-            tags = [
-                rg.TagRef("v2.0.0-RC1", previous), rg.TagRef("v2.0.0-RC2", sha),
-                rg.TagRef("v2.0.0-RC10", sha),
-            ]
+            _commit(repo, "stable", "pyproject.toml", PYPROJECT.replace("1.2.0", "1.1.0"))
+            _git(repo, "checkout", "-q", "-b", "develop")
+            previous = _commit(repo, "previous", "pyproject.toml", PYPROJECT.replace("1.2.0", "2.0.0rc1"))
+            sha = _commit(repo, "release", "pyproject.toml", PYPROJECT.replace("1.2.0", "2.0.0rc2"))
+            tags = [rg.TagRef("v2.0.0-RC1", previous), rg.TagRef("v2.0.0-RC2", sha)]
             args = argparse.Namespace(repo=tmp, body_out=str(repo / "notes.md"))
             env = {"SHA": sha, "VERSION": "2.0.0-RC2", "CLASS": "repair-github",
                    "TAG_OBJECT_SHA": sha, "RELEASE_EXISTS": "false"}
             with patch.dict(os.environ, env), patch.object(rg, "remote_tags", return_value=tags):
-                self.assertEqual(rg.cmd_promote(args), 0)
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(rg.cmd_promote(args), 0)
+                self.assertEqual(output.getvalue().splitlines(), ["main=update", "tag=skip", "release=draft"])
                 notes = Path(args.body_out).read_text(encoding="utf-8")
                 self.assertIn("compare/v2.0.0-RC1...v2.0.0-RC2", notes)
                 self.assertIn(" release\n", notes)
-                os.environ.update(CLASS="publish", TAG_OBJECT_SHA="")
-                with redirect_stderr(io.StringIO()) as log:
-                    self.assertEqual(rg.cmd_promote(args), 1)
-                    self.assertIn("newer-candidate", log.getvalue())
+                tags.append(rg.TagRef("v2.0.0-RC10", OTHER))
+                for klass in ("publish", "missing-file", "repair-github"):
+                    with self.subTest(klass=klass), redirect_stderr(io.StringIO()) as log:
+                        os.environ.update(CLASS=klass, TAG_OBJECT_SHA=sha if klass == "repair-github" else "")
+                        self.assertEqual(rg.cmd_promote(args), 1)
+                        self.assertIn("newer-candidate", log.getvalue())
+                _git(repo, "checkout", "-q", "main")
+                _git(repo, "merge", "--ff-only", "develop")
+                os.environ.update(CLASS="repair-github", TAG_OBJECT_SHA=sha)
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(rg.cmd_promote(args), 0)
+                self.assertEqual(output.getvalue().splitlines(), ["main=skip", "tag=skip", "release=draft"])
+
+    def test_candidate_promotion_rechecks_main_version_even_without_new_tags(self) -> None:
+        for main_version in ("2.0.0rc2", "2.0.0rc10", "2.0.0"):
+            with self.subTest(main_version=main_version), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp)
+                _init_repo(repo)
+                _commit(repo, "current", "pyproject.toml", PYPROJECT.replace("1.2.0", main_version))
+                _git(repo, "checkout", "-q", "-b", "develop")
+                candidate = PYPROJECT.replace("1.2.0", "2.0.0rc2") + "# Candidate commit\n"
+                sha = _commit(repo, "release", "pyproject.toml", candidate)
+                args = argparse.Namespace(repo=tmp, body_out=str(repo / "notes.md"))
+                env = {"SHA": sha, "VERSION": "2.0.0-RC2", "CLASS": "repair-github",
+                       "TAG_OBJECT_SHA": "", "RELEASE_EXISTS": "false"}
+                with patch.dict(os.environ, env), patch.object(rg, "remote_tags", return_value=[]):
+                    with redirect_stderr(io.StringIO()) as log:
+                        self.assertEqual(rg.cmd_promote(args), 1)
+                    self.assertIn("version-on-main", log.getvalue())
+                    self.assertFalse(Path(args.body_out).exists())
 
     def _plan(self, **overrides: object) -> rg.PromotePlan:
         values = {
@@ -914,13 +963,17 @@ class PromoteTest(unittest.TestCase):
             self._plan(klass="noop")
         self.assertEqual(caught.exception.reason, "noop")
 
-    def test_candidate_skips_marketplace_promotion(self) -> None:
+    def test_candidate_fast_forwards_main_without_recreating_existing_refs(self) -> None:
         plan = self._plan(version="2.0.0-RC1", notes_text="Preview.\n")
-        self.assertEqual((plan.main, plan.tag, plan.release), ("skip", "create", "published"))
-        with self.assertRaises(rg.GuardError):
+        self.assertEqual((plan.main, plan.tag, plan.release), ("update", "create", "published"))
+        repair = self._plan(version="2.0.0-RC1", klass="repair-github", tag_object_sha=SHA, release_exists=True)
+        self.assertEqual((repair.main, repair.tag, repair.release), ("update", "skip", "skip"))
+        with self.assertRaises(rg.GuardError) as caught:
             self._plan(version="2.0.0-RC1", main_is_ancestor_of_sha=False)
-        with self.assertRaises(rg.GuardError):
+        self.assertEqual(caught.exception.reason, "not-ancestor")
+        with self.assertRaises(rg.GuardError) as caught:
             self._plan(version="2.0.0-RC1", tag_object_sha=OTHER)
+        self.assertEqual(caught.exception.reason, "tag-moved")
 
     def test_publish_plan_does_not_force_or_delete(self) -> None:
         plan = self._plan(notes_text="Notes only.\n", vprev="v1.1.0")
@@ -978,6 +1031,35 @@ class PollTest(unittest.TestCase):
 
 
 class GitAncestorTest(unittest.TestCase):
+    def test_classify_checks_remote_candidates_when_pypi_already_has_the_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            _init_repo(repo)
+            _commit(repo, "version checker", "scripts/check-versions.py", "raise SystemExit(0)\n")
+            _commit(repo, "stable", "pyproject.toml", PYPROJECT.replace("1.2.0", "1.1.0"))
+            _git(repo, "checkout", "-q", "-b", "develop")
+            sha = _commit(repo, "release", "pyproject.toml", PYPROJECT.replace("1.2.0", "2.0.0rc2"))
+            checks = root / "checks.json"
+            checks.write_text(json.dumps({"check_runs": _green_checks()}), encoding="utf-8")
+            body = root / "pypi.json"
+            body.write_text(json.dumps(_pypi("2.0.0rc2")), encoding="utf-8")
+            args = argparse.Namespace(
+                repo=str(repo), check_runs=str(checks), pypi_status=200,
+                pypi_body=str(body), tag_object_sha=sha, release_exists=True,
+            )
+            env = {"SHA": sha, "VERSION": "2.0.0-RC2", "GITHUB_REF": "refs/heads/main",
+                   "GITHUB_REPOSITORY": rg.REPO, "GITHUB_OUTPUT": "", "GITHUB_STEP_SUMMARY": ""}
+            tags = [rg.TagRef("v2.0.0-RC2", sha)]
+            with patch.dict(os.environ, env), patch.object(rg, "remote_tags", return_value=tags):
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(rg.cmd_classify(args), 0)
+                self.assertEqual(output.getvalue().strip(), "repair-github")
+                tags.append(rg.TagRef("v2.0.0-RC10", OTHER))
+                with redirect_stderr(io.StringIO()) as log:
+                    self.assertEqual(rg.cmd_classify(args), 1)
+                self.assertIn("reason: conflict", log.getvalue())
+
     def test_main_descendant_and_main_ancestor_from_a_temp_repo(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
@@ -1142,7 +1224,33 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertNotIn(FROZEN_V110, text)
         self.assertNotIn(FROZEN_V100, text)
 
-    def test_workflow_candidate_checks_match_python_and_never_promote_main(self) -> None:
+    def test_only_successful_verified_publication_can_promote_main(self) -> None:
+        workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        before_publish, rest = workflow.split("\n  publish:\n")
+        publish, promote = rest.split("\n  promote:\n")
+        self.assertIn("needs: guard", before_publish)
+        self.assertIn('git show "$SHA:pyproject.toml"', before_publish)
+        self.assertIn("needs: [guard, build]\n    if: success() &&", publish)
+        self.assertIn("environment:\n      name: pypi", publish)
+        self.assertIn("id-token: write", publish)
+        self.assertLess(publish.index("inspect-dist"), publish.index("run_guard upload-files"))
+        self.assertLess(publish.index("run_guard upload-files"), publish.index("uv publish --trusted-publishing"))
+        self.assertTrue(publish.rstrip().endswith('run_guard poll --version "$VERSION" --dist dist'))
+        self.assertNotIn("continue-on-error:", workflow)
+        self.assertIn("needs: [guard, publish]\n    if: success() &&", promote)
+        self.assertIn("environment: release", promote)
+        self.assertNotIn("actions/create-github-app-token@", before_publish + publish)
+        self.assertIn("actions/create-github-app-token@", promote)
+        self.assertNotIn("gh api --method PATCH", before_publish + publish)
+        self.assertNotIn("reason: prerelease-main", promote)
+        patch_main = 'gh api --method PATCH /repos/kirich1409/maven-mcp/git/refs/heads/main -f sha="$SHA"'
+        self.assertEqual(promote.count(patch_main), 1)
+        self.assertLess(promote.index('release_guard.py" promote'), promote.index(patch_main))
+        self.assertLess(promote.index('if [ "$main_action" = "update" ]'), promote.index(patch_main))
+        self.assertLess(promote.index(patch_main), promote.index('if [ "$tag_action" = "create" ]'))
+        self.assertLess(promote.index("reason: tag-exists"), promote.index('-f ref="refs/tags/v${VERSION}"'))
+
+    def test_workflow_candidate_checks_match_python_and_mark_prereleases(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
         checks = [line.strip() for line in workflow.splitlines() if 'if ! [[ "$VERSION" =~' in line]
         self.assertEqual(len(checks), 5)
@@ -1156,7 +1264,6 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertIn("release_flags=(-F prerelease=true -f make_latest=false)", workflow)
         self.assertIn('"${release_flags[@]}"', workflow)
         self.assertIn("GITHUB_TOKEN: ${{ github.token }}", workflow)
-        self.assertLess(workflow.index("reason: prerelease-main"), workflow.index("gh api --method PATCH"))
         self.assertEqual(workflow.count("maven-mcp/${VERSION/-RC/rc}/json"), 2)
         self.assertEqual(workflow.count("release-listed"), 2)
         self.assertLess(workflow.index("release-listed"), workflow.index("release_exists=true"))
