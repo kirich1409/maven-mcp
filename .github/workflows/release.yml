@@ -50,8 +50,7 @@ jobs:
             echo "reason: version" >&2
             exit 1
           fi
-          if [ "$GITHUB_REPOSITORY" != "kirich1409/maven-mcp" ] ||
-             [[ "$GITHUB_REF" != refs/heads/main && "$GITHUB_REF" != refs/heads/release-control/2.0.0 ]]; then
+          if [ "$GITHUB_REF" != "refs/heads/main" ] || [ "$GITHUB_REPOSITORY" != "kirich1409/maven-mcp" ]; then
             echo "reason: ref" >&2
             exit 1
           fi
@@ -61,43 +60,10 @@ jobs:
           git rev-parse --verify --quiet refs/heads/main >/dev/null
           git rev-parse --verify --quiet refs/heads/develop >/dev/null
           test "$(git cat-file -t "$SHA")" = commit
+          # The workflow file and this script are the pair on main. The sha tree is the release.
+          git show refs/heads/main:scripts/release_guard.py > "${RUNNER_TEMP}/release_guard.py"
 
-      # Use the same trusted script in every job. The controller is the
-      # locked, reviewed child of the source commit and never the release.
-      - &stage-guard
-        name: Verify the dispatch and stage its guard
-        env:
-          SHA: ${{ inputs.sha }}
-          VERSION: ${{ inputs.version }}
-        run: |
-          set -euo pipefail
-          if [ "$GITHUB_REF" = refs/heads/main ]; then
-            git show refs/heads/main:scripts/release_guard.py > "${RUNNER_TEMP}/release_guard.py"
-            exit 0
-          fi
-          if [[ "$GITHUB_REF" != refs/heads/release-control/2.0.0 ||
-                "$GITHUB_REPOSITORY" != kirich1409/maven-mcp ||
-                "$GITHUB_EVENT_NAME" != workflow_dispatch ||
-                "$GITHUB_REF_PROTECTED" != true ||
-                "$GITHUB_WORKFLOW_SHA" != "$GITHUB_SHA" ||
-                "$SHA" != d9849689701b5b2fc1dfbc997f5593b686ab95ee ||
-                "$VERSION" != 2.0.0 ]]; then
-            echo "reason: release-control" >&2
-            exit 1
-          fi
-          GIT_TERMINAL_PROMPT=0 git fetch --no-tags origin "$GITHUB_REF"
-          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
-          test "$(git log -1 --format=%P "$GITHUB_SHA")" = "$SHA"
-          test "$(git rev-parse HEAD)" = "$SHA"
-          git merge-base --is-ancestor "$GITHUB_SHA" refs/heads/develop
-          case "$(git rev-parse refs/heads/main)" in
-            bed3b3af928de37cdeca8e2cb840f434ac4b0743|"$SHA") ;;
-            *) echo "reason: release-control-main" >&2; exit 1 ;;
-          esac
-          git show "${GITHUB_SHA}:scripts/release_guard.py" > "${RUNNER_TEMP}/release_guard.py"
-          echo "Release controller $GITHUB_SHA for source $SHA" >> "$GITHUB_STEP_SUMMARY"
-
-      # Upload before running the release tree's check-versions.py. This job does not run uv build.
+      # Main blob, uploaded before the sha's check-versions.py runs. This job does not run uv build.
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: release-guard
@@ -244,11 +210,6 @@ jobs:
           ref: ${{ inputs.sha }}
           persist-credentials: false
 
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: release-guard
-          path: ${{ runner.temp }}/trusted
-
       - name: Reject a hooked build and stage source bytes
         env:
           SHA: ${{ inputs.sha }}
@@ -258,9 +219,11 @@ jobs:
             echo "reason: sha" >&2
             exit 1
           fi
-          test "$(git rev-parse HEAD)" = "$SHA"
+          git remote set-url origin https://github.com/kirich1409/maven-mcp.git
+          GIT_TERMINAL_PROMPT=0 git fetch --no-tags origin refs/heads/main:refs/heads/main
+          git show refs/heads/main:scripts/release_guard.py > "${RUNNER_TEMP}/release_guard.py"
           git show "$SHA:pyproject.toml" > "${RUNNER_TEMP}/pyproject.toml"
-          python3 "${RUNNER_TEMP}/trusted/release_guard.py" assert-build --pyproject "${RUNNER_TEMP}/pyproject.toml"
+          python3 "${RUNNER_TEMP}/release_guard.py" assert-build --pyproject "${RUNNER_TEMP}/pyproject.toml"
           mkdir -p "${RUNNER_TEMP}/expected"
           cp "${RUNNER_TEMP}/pyproject.toml" "${RUNNER_TEMP}/expected/pyproject.toml"
           git show "$SHA:README.md" > "${RUNNER_TEMP}/expected/README.md"
@@ -455,8 +418,7 @@ jobs:
             echo "reason: version" >&2
             exit 1
           fi
-          if [ "$GITHUB_REPOSITORY" != "kirich1409/maven-mcp" ] ||
-             [[ "$GITHUB_REF" != refs/heads/main && "$GITHUB_REF" != refs/heads/release-control/2.0.0 ]]; then
+          if [ "$GITHUB_REF" != "refs/heads/main" ] || [ "$GITHUB_REPOSITORY" != "kirich1409/maven-mcp" ]; then
             echo "reason: ref" >&2
             exit 1
           fi
@@ -466,8 +428,7 @@ jobs:
           git rev-parse --verify --quiet refs/heads/main >/dev/null
           git rev-parse --verify --quiet refs/heads/develop >/dev/null
           test "$(git cat-file -t "$SHA")" = commit
-
-      - *stage-guard
+          git show refs/heads/main:scripts/release_guard.py > "${RUNNER_TEMP}/release_guard.py"
 
       - uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1
         id: release-app
