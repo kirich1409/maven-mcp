@@ -76,6 +76,7 @@ class ClassifyFacts:
     pypi_body: Optional[dict]
     tag_object_sha: Optional[str]
     release_exists: bool
+    candidate_tags: Sequence[TagRef] = ()
 
 
 @dataclass
@@ -481,6 +482,7 @@ def _is_publish(facts: ClassifyFacts) -> bool:
         facts.tag_object_sha is None
         and not facts.release_exists
         and version_greater(facts.version, facts.version_on_main)
+        and not newer_candidate_exists(facts.version, facts.candidate_tags)
         and facts.main_is_ancestor_of_sha
     )
 
@@ -713,17 +715,45 @@ def parse_ls_remote_tags(text: str) -> List[TagRef]:
     ]
 
 
+def remote_tags() -> List[TagRef]:
+    remote = subprocess.run(
+        ["git", "ls-remote", f"https://github.com/{REPO}.git", "refs/tags/*"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if remote.returncode != 0:
+        raise GuardError("ls-remote")
+    return parse_ls_remote_tags(remote.stdout)
+
+
+def newer_candidate_exists(version: str, tags: Sequence[TagRef]) -> bool:
+    # Candidates leave main on the last stable version. Compare ordinals
+    # across all tags of this triple, even on a different commit lineage.
+    if not is_candidate(version):
+        return False
+    prefix = "v" + version.split("-RC")[0] + "-RC"
+    return any(
+        tag.name.startswith(prefix) and version_greater(tag.name[1:], version)
+        for tag in tags
+    )
+
+
 def select_vprev(
     tags: Sequence[TagRef],
     is_ancestor_of_sha: Callable[[str], bool],
+    version: str,
 ) -> Optional[str]:
+    target = parse_version(version)
+    if target is None:
+        raise GuardError("version")
     best_name: Optional[str] = None
     best_version: Optional[VersionKey] = None
     for tag in tags:
         if not tag.name.startswith("v"):
             continue
         parsed = parse_version(tag.name[1:])
-        if parsed is None:
+        if parsed is None or parsed >= target:
             continue
         if not is_ancestor_of_sha(tag.object_sha):
             continue
@@ -888,8 +918,7 @@ def sdist_version(path: Path) -> str:
 
 # Match the explicit hatchling source distribution. New tests, workflows
 # and local build files cannot accidentally become part of a PyPI release.
-SDIST_MEMBERS = frozenset({
-    ".gitignore",
+SDIST_REQUIRED_MEMBERS = frozenset({
     "LICENSE",
     "PKG-INFO",
     "README.md",
@@ -897,9 +926,11 @@ SDIST_MEMBERS = frozenset({
     "plugin/server/compat-matrices.json",
     "plugin/server/server.py",
 })
+SDIST_MEMBERS = SDIST_REQUIRED_MEMBERS | {".gitignore"}
 
 
-def _require_sdist_members(path: Path) -> None:
+def _require_sdist_members(path: Path, version: str) -> None:
+    root = f"maven_mcp-{distribution_version(version)}"
     seen: set[str] = set()
     with tarfile.open(path, "r:gz") as archive:
         for member in archive.getmembers():
@@ -912,12 +943,15 @@ def _require_sdist_members(path: Path) -> None:
                 or ".." in parts
                 or "" in parts
                 or len(parts) < 2
+                or parts[0] != root
             ):
                 raise GuardError("sdist-member")
             rel = "/".join(parts[1:])
             if rel not in SDIST_MEMBERS or rel in seen:
                 raise GuardError("sdist-member")
             seen.add(rel)
+    if not SDIST_REQUIRED_MEMBERS.issubset(seen):
+        raise GuardError("sdist-member")
 
 
 def _sdist_file(path: Path, suffix: str) -> bytes:
@@ -943,7 +977,7 @@ def _sdist_file(path: Path, suffix: str) -> bytes:
 
 
 def inspect_sdist(path: Path, version: str, matrix: bytes, server: bytes) -> None:
-    _require_sdist_members(path)
+    _require_sdist_members(path, version)
     if sdist_version(path) != distribution_version(version):
         raise GuardError("sdist-version")
     if _sdist_file(path, "/plugin/server/server.py") != server:
@@ -1106,12 +1140,21 @@ def release_tag_present(payload: object, tag: str) -> bool:
     """True when a Release object, a list, or paginated pages name tag.
 
     `gh api --paginate --slurp` yields a list of page arrays. A single
-    object is the get-by-tag shape. A draft counts.
+    object is the get-by-tag shape. A draft counts. A candidate with the
+    wrong release type must fail the run, including during promotion.
     """
     if isinstance(payload, dict):
-        return payload.get("tag_name") == tag
+        if payload.get("tag_name") != tag:
+            return False
+        if tag.startswith("v") and is_candidate(tag[1:]) and payload.get("prerelease") is not True:
+            raise GuardError("release-prerelease")
+        return True
     if isinstance(payload, list):
-        return any(release_tag_present(item, tag) for item in payload)
+        found = False
+        for item in payload:
+            if release_tag_present(item, tag):
+                found = True
+        return found
     return False
 
 
@@ -1226,6 +1269,7 @@ def cmd_classify(args: argparse.Namespace) -> int:
         pypi_body = _read_pypi_body(Path(args.pypi_body) if args.pypi_body else None, args.pypi_status)
         state = read_git_state(repo, sha)
         version_on_main = project_version(git_show(repo, "refs/heads/main:pyproject.toml"))
+        candidate_tags = remote_tags() if args.pypi_status == 404 and is_candidate(version) else []
         # Main first: the SHA script can edit .git/config before the next git call.
         check_versions_main_ok = check_versions_on_main(repo)
         check_versions_sha_ok = _check_versions(repo, version)
@@ -1242,6 +1286,7 @@ def cmd_classify(args: argparse.Namespace) -> int:
             pypi_body=pypi_body,
             tag_object_sha=tag_sha,
             release_exists=args.release_exists,
+            candidate_tags=candidate_tags,
         )
         spec = GuardSpec(
             github_ref=ref,
@@ -1387,12 +1432,13 @@ def cmd_poll(args: argparse.Namespace) -> int:
 def cmd_release_listed(args: argparse.Namespace) -> int:
     try:
         payload = json.loads(Path(args.body).read_text(encoding="utf-8"))
+        return 0 if release_tag_present(payload, args.tag) else 1
+    except GuardError as exc:
+        print(f"reason: {exc.reason}", file=sys.stderr)
+        return 2
     except (OSError, json.JSONDecodeError) as exc:
         print(f"reason: release-json:{type(exc).__name__}", file=sys.stderr)
         return 2
-    if release_tag_present(payload, args.tag):
-        return 0
-    return 1
 
 
 def _notes_from_git(repo: Path, sha: str, version: str) -> Optional[str]:
@@ -1413,20 +1459,14 @@ def cmd_promote(args: argparse.Namespace) -> int:
         if not SHA_RE.fullmatch(sha) or parse_version(version) is None:
             raise GuardError("inputs")
         state = read_git_state(repo, sha)
-        remote = subprocess.run(
-            ["git", "ls-remote", f"https://github.com/{REPO}.git", "refs/tags/*"],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        if remote.returncode != 0:
-            raise GuardError("ls-remote")
-        tags = parse_ls_remote_tags(remote.stdout)
+        tags = remote_tags()
+        if klass == "publish" and newer_candidate_exists(version, tags):
+            raise GuardError("newer-candidate")
 
         def ancestor_of_sha(commit: str) -> bool:
             return is_ancestor(repo, commit, sha)
 
-        vprev = select_vprev(tags, ancestor_of_sha)
+        vprev = select_vprev(tags, ancestor_of_sha, version)
         log = ""
         if vprev:
             previous = next(tag.object_sha for tag in tags if tag.name == vprev)
