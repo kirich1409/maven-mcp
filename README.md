@@ -120,7 +120,7 @@ uvx --from ./maven_mcp-2.0.0rc1-py3-none-any.whl maven-mcp
 
 On macOS, use `shasum -a 256 -c SHA256SUMS`. To test the skills and hooks, extract the source ZIP and use the [local plugin setup](#local-path-development). The server can also run from the source directory with `python3 plugin/server/server.py`.
 
-After this candidate is published on PyPI, opt in with `uvx --from maven-mcp==2.0.0rc1 maven-mcp`. Marketplace installs follow the stable branch.
+After this candidate is published on PyPI, opt in with `uvx --from maven-mcp==2.0.0rc1 maven-mcp`. Marketplace installs and updates follow `main` and will receive RC1 when the Release App advances that branch. GitHub Latest stays on the stable release.
 
 ### Claude Code (marketplace)
 

@@ -444,6 +444,17 @@ def classify(facts: ClassifyFacts) -> str:
         return "noop"
     if facts.sha in FROZEN_SHAS or f"v{facts.version}" in FROZEN_TAGS:
         raise GuardError("conflict")
+    # A GitHub repair can still advance main after PyPI accepted the files.
+    # Apply the same ordering checks as for a new candidate until it lands.
+    if (
+        is_candidate(facts.version)
+        and not facts.sha_is_ancestor_of_main
+        and (
+            not version_greater(facts.version, facts.version_on_main)
+            or newer_candidate_exists(facts.version, facts.candidate_tags)
+        )
+    ):
+        raise GuardError("conflict")
     if facts.pypi_status == 404:
         if _is_publish(facts):
             return "publish"
@@ -470,10 +481,7 @@ def _is_noop(facts: ClassifyFacts) -> bool:
         json_gate_matches(facts.pypi_status, facts.pypi_body, facts.version)
         and facts.tag_object_sha == facts.sha
         and facts.release_exists
-        and (
-            facts.sha_is_ancestor_of_main
-            or (is_candidate(facts.version) and facts.main_is_ancestor_of_sha)
-        )
+        and facts.sha_is_ancestor_of_main
     )
 
 
@@ -482,7 +490,6 @@ def _is_publish(facts: ClassifyFacts) -> bool:
         facts.tag_object_sha is None
         and not facts.release_exists
         and version_greater(facts.version, facts.version_on_main)
-        and not newer_candidate_exists(facts.version, facts.candidate_tags)
         and facts.main_is_ancestor_of_sha
     )
 
@@ -728,13 +735,14 @@ def remote_tags() -> List[TagRef]:
 
 
 def newer_candidate_exists(version: str, tags: Sequence[TagRef]) -> bool:
-    # Candidates leave main on the last stable version. Compare ordinals
-    # across all tags of this triple, even on a different commit lineage.
+    # A newer candidate or the final tag supersedes this candidate, even
+    # on a different commit lineage. Ignore tags for unrelated triples.
     if not is_candidate(version):
         return False
-    prefix = "v" + version.split("-RC")[0] + "-RC"
+    final = "v" + version.split("-RC")[0]
     return any(
-        tag.name.startswith(prefix) and version_greater(tag.name[1:], version)
+        tag.name == final
+        or (tag.name.startswith(final + "-RC") and version_greater(tag.name[1:], version))
         for tag in tags
     )
 
@@ -814,8 +822,8 @@ def promote_plan(
         raise GuardError("not-ancestor")
     if tag_object_sha is not None and tag_object_sha != sha:
         raise GuardError("tag-moved")
-    # Marketplace installs follow main and must stay on the last stable version.
-    main_action = "skip" if main_sha == sha or is_candidate(version) else "update"
+    # The protected Release App executes this plan only after the PyPI gate.
+    main_action = "skip" if main_sha == sha else "update"
     tag_action = "skip" if tag_object_sha == sha else "create"
     if release_exists:
         plan = PromotePlan(main=main_action, tag=tag_action, release="skip", body="")
@@ -1269,7 +1277,9 @@ def cmd_classify(args: argparse.Namespace) -> int:
         pypi_body = _read_pypi_body(Path(args.pypi_body) if args.pypi_body else None, args.pypi_status)
         state = read_git_state(repo, sha)
         version_on_main = project_version(git_show(repo, "refs/heads/main:pyproject.toml"))
-        candidate_tags = remote_tags() if args.pypi_status == 404 and is_candidate(version) else []
+        candidate_tags = (
+            remote_tags() if is_candidate(version) and not state.sha_is_ancestor_of_main else []
+        )
         # Main first: the SHA script can edit .git/config before the next git call.
         check_versions_main_ok = check_versions_on_main(repo)
         check_versions_sha_ok = _check_versions(repo, version)
@@ -1460,8 +1470,12 @@ def cmd_promote(args: argparse.Namespace) -> int:
             raise GuardError("inputs")
         state = read_git_state(repo, sha)
         tags = remote_tags()
-        if klass == "publish" and newer_candidate_exists(version, tags):
-            raise GuardError("newer-candidate")
+        if is_candidate(version) and (klass == "publish" or state.main_sha != sha):
+            if newer_candidate_exists(version, tags):
+                raise GuardError("newer-candidate")
+            version_on_main = project_version(git_show(repo, "refs/heads/main:pyproject.toml"))
+            if not version_greater(version, version_on_main):
+                raise GuardError("version-on-main")
 
         def ancestor_of_sha(commit: str) -> bool:
             return is_ancestor(repo, commit, sha)

@@ -433,7 +433,7 @@ jobs:
           owner: kirich1409
           repositories: maven-mcp
 
-      - name: Promote stable releases on main, tag, and create the Release
+      - name: Fast-forward main, tag, and create the Release
         env:
           GH_TOKEN: ${{ steps.release-app.outputs.token }}
           SHA: ${{ inputs.sha }}
@@ -510,10 +510,6 @@ jobs:
           esac
           release_flags=()
           if [[ "$VERSION" == *-RC* ]]; then
-            if [ "$main_action" != "skip" ]; then
-              echo "reason: prerelease-main" >&2
-              exit 1
-            fi
             release_flags=(-F prerelease=true -f make_latest=false)
           fi
           main_now="$(git rev-parse refs/heads/main)"
