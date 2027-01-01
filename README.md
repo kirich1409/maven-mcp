@@ -107,6 +107,21 @@ Cache location, private-repo credentials, mirrors, TLS, and the rest of the vari
 
 ## Installation
 
+### Test 2.0.0-RC1
+
+Read the [release notes](docs/releases/v2.0.0-RC1.md) and [migration guide](docs/migration-2.0.md) first, especially if your build uses private coordinates. Refresh your client's tool list when switching versions.
+
+For a test build, open the matching [develop CI run](https://github.com/kirich1409/maven-mcp/actions/workflows/ci.yml?query=branch%3Adevelop+event%3Apush), sign in and download the `maven-mcp-2.0.0-RC1-<commit>` artifact. Extract it and check that `COMMIT` matches the run. From that directory, verify the files and start the standalone server.
+
+```sh
+sha256sum -c SHA256SUMS
+uvx --from ./maven_mcp-2.0.0rc1-py3-none-any.whl maven-mcp
+```
+
+On macOS, use `shasum -a 256 -c SHA256SUMS`. To test the skills and hooks, extract the source ZIP and use the [local plugin setup](#local-path-development). The server can also run from the source directory with `python3 plugin/server/server.py`.
+
+After this candidate is published on PyPI, opt in with `uvx --from maven-mcp==2.0.0rc1 maven-mcp`. Marketplace installs follow the stable branch.
+
 ### Claude Code (marketplace)
 
 ```
