@@ -26,6 +26,8 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 REPO = "kirich1409/maven-mcp"
+CONTROL_REF = "refs/heads/release-control/2.0.0"
+CONTROL_TARGET = "d9849689701b5b2fc1dfbc997f5593b686ab95ee"
 PYPI_PROJECT_URL = "https://pypi.org/pypi/maven-mcp/{version}/json"
 
 SHA_RE = re.compile(r"[0-9a-f]{40}")
@@ -594,11 +596,17 @@ class GuardSpec:
     pyproject_text: str
     check_runs: List[dict]
     facts: ClassifyFacts
+    protected_dispatch: bool = False
 
 
 def evaluate(spec: GuardSpec) -> GuardOutcome:
     """Preconditions, then classification. Rule 4 is not a precondition."""
-    if spec.github_ref != "refs/heads/main":
+    if spec.github_ref != "refs/heads/main" and not (
+        spec.github_ref == CONTROL_REF
+        and spec.protected_dispatch
+        and spec.sha == CONTROL_TARGET
+        and spec.version == "2.0.0"
+    ):
         return _fail("ref")
     if spec.github_repository != REPO:
         return _fail("repository")
@@ -1301,6 +1309,10 @@ def cmd_classify(args: argparse.Namespace) -> int:
         spec = GuardSpec(
             github_ref=ref,
             github_repository=repository,
+            protected_dispatch=(
+                os.environ.get("GITHUB_REF_PROTECTED") == "true"
+                and os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+            ),
             sha=sha,
             version=version,
             object_type=state.object_type,

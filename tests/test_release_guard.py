@@ -1159,6 +1159,75 @@ class GitAncestorTest(unittest.TestCase):
 
 
 class WorkflowContractTest(unittest.TestCase):
+    def test_control_dispatch_is_scoped_to_one_source_and_still_requires_ci(self) -> None:
+        source = _facts(sha=rg.CONTROL_TARGET, version="2.0.0")
+        spec = _spec(source, github_ref=rg.CONTROL_REF, protected_dispatch=True)
+        self.assertEqual(rg.evaluate(spec).klass, "publish")
+        for field, value in (
+            ("github_ref", "refs/heads/develop"),
+            ("github_ref", "refs/tags/release-control/2.0.0"),
+            ("github_repository", "other/maven-mcp"),
+            ("protected_dispatch", False),
+            ("sha", OTHER),
+            ("version", "2.0.0-RC1"),
+            ("sha_is_ancestor_of_develop", False),
+            ("check_runs", []),
+        ):
+            with self.subTest(field=field, value=value), patch.object(spec, field, value):
+                self.assertFalse(rg.evaluate(spec).ok)
+
+    def test_control_guard_comes_from_locked_workflow_before_app_access(self) -> None:
+        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        guard, other = workflow.split("\n  build:\n")
+        promote = other.split("\n  promote:\n")[1]
+        self.assertLess(promote.index("- *stage-guard"), promote.index("actions/create-github-app-token@"))
+        step = guard.split("      - &stage-guard\n")[1].split("\n      # Upload")[0].split("run: |\n")[1]
+        self.assertIn(rg.CONTROL_TARGET, step)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            _init_repo(repo)
+            path = "scripts/release_guard.py"
+            base = _commit(repo, "main", path, "baseline")
+            _git(repo, "checkout", "-qb", "develop")
+            target = _commit(repo, "release", path, "source")
+            controller = _commit(repo, "controller", path, "trusted")
+            _git(repo, "branch", "release-control/2.0.0")
+            _commit(repo, "restore", path, "source")
+            _git(repo, "checkout", "-q", "--detach", target)
+            _git(repo, "remote", "add", "origin", str(repo))
+            # Run the real step with the two pinned commits mapped into the test history.
+            step = step.replace(rg.CONTROL_TARGET, target).replace("bed3b3af928de37cdeca8e2cb840f434ac4b0743", base)
+            env = {
+                "PATH": os.environ["PATH"], "RUNNER_TEMP": tmp, "GITHUB_STEP_SUMMARY": str(root / "summary"),
+                "GITHUB_REF": rg.CONTROL_REF, "GITHUB_REPOSITORY": rg.REPO, "GITHUB_REF_PROTECTED": "true",
+                "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_SHA": controller,
+                "GITHUB_WORKFLOW_SHA": controller, "SHA": target, "VERSION": "2.0.0",
+            }
+            staged = root / "release_guard.py"
+
+            def stage(**changes: str) -> int:
+                staged.unlink(missing_ok=True)
+                return subprocess.run(
+                    ["bash", "-c", step], env={**env, **changes}, cwd=repo, capture_output=True, check=False,
+                ).returncode
+
+            self.assertEqual(stage(), 0)
+            self.assertEqual(staged.read_text(), "trusted")
+            self.assertEqual(stage(GITHUB_REF="refs/heads/main"), 0)
+            self.assertEqual(staged.read_text(), "baseline")
+            for name, value in (
+                ("GITHUB_REF_PROTECTED", "false"), ("GITHUB_EVENT_NAME", "push"),
+                ("GITHUB_WORKFLOW_SHA", target), ("GITHUB_REF", "refs/heads/develop"),
+                ("VERSION", "2.0.1"), ("SHA", controller), ("GITHUB_REPOSITORY", "other/maven-mcp"),
+            ):
+                with self.subTest(name=name):
+                    self.assertNotEqual(stage(**{name: value}), 0)
+                    self.assertFalse(staged.exists())
+            _git(repo, "branch", "-f", "release-control/2.0.0", "develop")
+            self.assertNotEqual(stage(), 0)
+            self.assertFalse(staged.exists())
+
     def test_guard_authenticates_only_github_reads(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
         guard = workflow.split("\n  guard:\n")[1].split("\n  build:\n")[0]
