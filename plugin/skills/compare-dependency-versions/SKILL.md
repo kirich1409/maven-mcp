@@ -44,4 +44,10 @@ Name one version only when `currentLine` is `release` and the candidates contain
 
 ## Fallback (MCP unavailable only)
 
-Fetch `maven-metadata.xml` per artifact and list the same candidate rows the server would: newest bare stable of the pin's minor, of each newer minor, and of each higher major, plus the newest newer known prerelease of each numeric core. Skips project-declared private repos.
+Respect offline and mirror settings. Use the same repository selection as the
+`/latest-version` fallback. For each pin, show the newest newer bare stable in its
+minor, each newer minor and each higher major. Also keep the newest newer known
+prerelease per numeric core and the newest newer version of each unclassified
+line. Skip datestamp versions when ordinary versions exist. Identify the source
+and any missing private repository checks. If you cannot reproduce the comparison,
+report the limitation and leave the version open.

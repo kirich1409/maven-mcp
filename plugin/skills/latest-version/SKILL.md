@@ -80,8 +80,10 @@ The user provides `groupId:artifactId`, for example:
 
 ## Fallback (MCP unavailable only)
 
-If `get_latest_version` cannot be called, fetch `maven-metadata.xml` from public repos
-(Maven Central → Google Maven for Android/Google groups → Gradle Plugin Portal for
-`.gradle.plugin` markers), parse `<version>` / `<latest>` / `<release>`, and pick the
-highest stable version for a default lookup. For explicit variants or prereleases report the unavailable lookup instead of silently switching policy. Note that this path **skips project-declared private repos** and
-relocation detection — say so when reporting.
+Respect the project's offline and mirror settings. If direct public access is allowed,
+query one repository for `maven-metadata.xml`. Use the Gradle Plugin Portal for plugin
+markers, Google Maven for supported Google and Android groups, and Maven Central
+otherwise. Read the version list, keeping the publisher's tags separate. For a default
+lookup, select the newest bare stable. If you cannot reproduce the requested line or
+prerelease policy, report it as unavailable. Explain that this skips private repository
+checks and POM relocation detection.

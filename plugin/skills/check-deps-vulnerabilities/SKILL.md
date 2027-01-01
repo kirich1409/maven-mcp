@@ -5,14 +5,13 @@ description: >-
   "scan CVEs", "check dependency vulnerabilities", "are my dependencies
   vulnerable", "security audit dependencies", "find CVEs in deps", "OSV scan",
   or wants to know which Maven/Gradle dependencies have known CVE/GHSA
-  advisories. Resolves the Gradle project via gradlew and reports vulnerabilities via OSV.dev.
+  advisories. Checks Gradle and Maven projects against OSV.dev.
 ---
 
 # Check Dependency Vulnerabilities
 
-Scan the current Gradle project for known CVE/GHSA advisories on Gradle-resolved direct
-production dependencies and offer remediation through targeted version updates. Requires
-`gradlew` at the project root.
+Check the project's direct production dependencies for known CVE/GHSA advisories.
+Gradle projects require `gradlew`. Maven projects use the reactor POM scan.
 
 ## Step 1 — Collect coordinates via MCP (preferred)
 
@@ -23,17 +22,24 @@ test scopes). Use the per-dependency `vulnerabilities` from the result. List any
 **Option B (vulns only):**
 
 1. Call `scan_project_dependencies` with `projectPath` (default cwd).
-2. Keep production-scoped, versioned coordinates (exclude test configurations unless asked).
-3. Call **`get_dependency_vulnerabilities`** with those `{groupId, artifactId, version}`
-   entries (and `projectPath` so Gradle plugin markers resolve to implementation GAVs).
+2. Keep production-scoped coordinates. Use `effectiveVersion` for Maven rows without
+   a literal version. List unresolved pins separately as unchecked.
+3. Call **`get_dependency_vulnerabilities`** with batches of at most 100
+   `{groupId, artifactId, version}` entries. Pass the same `projectPath` each time.
+   Keep the input order when joining responses.
 
-Use the tool output fields as-is: `id`, `summary`, `severity`, `fixedVersion`, `malicious`,
-`safeUpgrade`, and `resolvedImplementation` when present. Do **not** re-derive
-severity/summary from a raw OSV querybatch response while the MCP tool works.
+For both options check `partial`, `mavenIssues`, `gradleErrors` and `notes`.
+Report missing modules and failed configurations. Keep findings on
+`resolvedBy: "provenance"` rows such as unused catalog aliases separate from
+findings on Gradle-selected dependencies. An unused alias does not establish exposure.
 
 ## Step 2 — Build the report
 
 List dependencies with `capabilityUnavailable` separately as unverified. Keep any known findings, including first-page findings on a `truncated` row. A failed batch does not invalidate successful siblings.
+
+Audit findings provide `id`, `malicious` and any available `severity` and `fixedVersion`.
+Omit the Summary column unless `get_dependency_vulnerabilities` supplied advisory text.
+Use that tool for details on the exact pins if needed. Flag malicious packages first.
 
 Report each advisory with `detailsUnavailable` even if its severity is unknown. Say whether a cap, deadline or provider failure prevented lookup. Carry `summary.advisoriesWithoutDetails` from the audit when available. Missing details cannot show whether a fix exists.
 
@@ -56,7 +62,7 @@ Link advisories as `https://osv.dev/vulnerability/{id}`.
 `Total: N findings across M packages (X critical, Y high, Z medium, W low).`
 `Scanned: K dependencies total. Test configurations excluded.`
 
-**If there are no findings and all requested queries completed**
+**If there are no findings, the project scan is complete and all requested queries completed**
 > No known vulnerabilities found in production dependencies. (Scanned K dependencies. Test configurations were excluded.)
 
 Then stop — no remediation prompt.
@@ -76,7 +82,7 @@ When at least one finding exists, ask the user — one question, four options:
 4. **Report only** — make no changes.
 
 **Evaluate fixes before editing.** Call `get_dependency_vulnerabilities` with
-`verifySafeUpgrade: true`, `projectPath` and the affected original pins. The inferred
+`verifySafeUpgrade: true`, `projectPath` and at most 100 original pins per call. The inferred
 `safeUpgrade.version` comes from the queried package and the line containing the pin.
 The candidate may still be affected. Use it for remediation only when `verification`
 is `checked`, `fixesAllKnown` is `true`, and `connectable` is true. Check compatibility
@@ -100,14 +106,17 @@ When the user picks option 1 or 2:
 State when relevant:
 
 - Test / build / annotation-processor configurations excluded by default.
-- Direct Gradle-resolved coordinates only — not the full transitive closure.
+- Direct dependencies only. A complete transitive audit needs separate graph checks.
 - Gradle plugin findings apply to `resolvedImplementation`. Show the original marker pin
   alongside the actual implementation GAV. With `implementationStatus: "unknown"`, the
   plugin was skipped. Report it as unverified, including in an issues-only audit.
 - Composite builds via `includeBuild` may be incomplete.
-- Versions come from Gradle resolution (`resolvedBy: "gradle"`), not build-file text parsing.
+- Only `resolvedBy: "gradle"` identifies versions selected by Gradle.
 
 ## Fallback (MCP unavailable only)
+
+Respect offline settings and configured service endpoints. If public access is
+disabled and no approved provider is available, mark the check incomplete and stop.
 
 Glob/Read build files, extract production GAVs, POST
 `https://api.osv.dev/v1/querybatch`, then **hydrate** each unique id with

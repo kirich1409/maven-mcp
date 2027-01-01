@@ -29,6 +29,7 @@ If `observedAt` is present, report the cached observation time. Use the row time
      in the same report (adds extra POM/GitHub fetches, so it's opt-in)
 
 2. Present the report:
+   - Inspect `gradleErrors` and `notes` even when `partial` is absent. Keep `resolvedBy: "provenance"` rows such as unused aliases separate from resolved runtime dependencies. A catalog-only result cannot establish full project coverage.
    - Gradle can select the same `currentVersion` for several modules. Show each usage with its matching `usages[].sources`, including the declared configuration and any differing `requestedVersion`. If `sourceAmbiguous` is true, explain which files could be involved or which usage lacks a match. Do not select an edit target from the first usage.
    - Use Gradle's reported file for remapped modules. When an alias and a literal both match, keep both visible. Check constraints separately when explaining why Gradle selected a different version.
    - For Maven, include every `mavenIssues` path and reason. The audit excludes plugin classpaths and skips profile declarations. With `partial: true`, qualify the totals as covering the rows that could be scanned. A skipped module is outside those counts. Keep its diagnostic even with `onlyIssues: true`.

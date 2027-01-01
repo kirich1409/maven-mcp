@@ -18655,6 +18655,8 @@ _MANAGED_BY_SCHEMA: Dict[str, Any] = {
     "required": ["kind"],
 }
 _GRADLE_SOURCE_FIELDS: Dict[str, Any] = {
+    "isPlatform": {"type": "boolean"},
+    "platformKind": {"type": ["string", "null"]},
     "sourceAmbiguous": {
         "type": "boolean",
         "description": "True when no single declaration covers every resolved usage in this row.",
@@ -19091,6 +19093,9 @@ TOOLS: List[Dict[str, Any]] = [
                     },
                 },
                 "deadRepositoryHints": {"type": "array", "items": {"type": "object"}},
+                "resolvedBy": {"type": "string"},
+                "gradleErrors": {"type": "array", "items": {"type": "string"}},
+                "notes": {"type": "array", "items": {"type": "string"}},
                 "partial": {"type": "boolean"},
                 "mavenIssues": _MAVEN_ISSUES_SCHEMA,
             },
@@ -19468,6 +19473,8 @@ TOOLS: List[Dict[str, Any]] = [
                                     "openIssues": {"type": "integer"},
                                     "archived": {"type": "boolean"},
                                     "ownerType": {"type": "string"},
+                                    "ownerPublicRepos": {"type": ["integer", "null"]},
+                                    "ownerAccountCreatedAt": {"type": ["string", "null"]},
                                     "lastCommit": {"type": ["string", "null"]},
                                     "lastRelease": {"type": ["string", "null"]},
                                     "releaseCount": {"type": "integer"},
@@ -19704,6 +19711,8 @@ TOOLS: List[Dict[str, Any]] = [
                             "currentLine": {"type": "string"},
                             "currentStability": {"type": "string"},
                             "candidates": {"type": "array", "items": _CANDIDATE_SCHEMA},
+                            "error": {"type": "string"},
+                            "signals": {"type": "array", "items": {"type": "string"}},
                             "relocatedTo": _GAV_SCHEMA,
                             "effectiveVersion": {"type": "string"},
                             "managedBy": _MANAGED_BY_SCHEMA,
@@ -19757,10 +19766,32 @@ TOOLS: List[Dict[str, Any]] = [
                 },
                 "partial": {"type": "boolean"},
                 "mavenIssues": _MAVEN_ISSUES_SCHEMA,
+                "gradleErrors": {"type": "array", "items": {"type": "string"}},
+                "notes": {"type": "array", "items": {"type": "string"}},
+                "newLicenseCategories": {"type": "array", "items": {"type": "string"}},
                 "licenses": {
                     "type": "object",
                     "properties": {
-                        "dependencies": {"type": "array", "items": _OBSERVED_GAV_SCHEMA},
+                        "summary": {
+                            "type": "object",
+                            "properties": {
+                                "byCategory": {"type": "object", "additionalProperties": {"type": "integer"}},
+                                "uniqueSpdxIds": {"type": "array", "items": {"type": "string"}},
+                                "hasUnknown": {"type": "boolean"},
+                                "hasProprietaryOrCopyleft": {"type": "boolean"},
+                            },
+                        },
+                        "dependencies": {
+                            "type": "array",
+                            "items": {
+                                **_OBSERVED_GAV_SCHEMA,
+                                "properties": {
+                                    **_OBSERVED_GAV_SCHEMA["properties"],
+                                    **{field: _LICENSE_RESULT_SCHEMA["properties"][field]
+                                       for field in ("spdxId", "name", "url", "source", "category", "notes")},
+                                },
+                            },
+                        },
                     },
                 },
                 "summary": {

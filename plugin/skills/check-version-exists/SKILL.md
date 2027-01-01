@@ -59,7 +59,7 @@ result, not that failure, and not "not found".
 
 ## Fallback (MCP unavailable only)
 
-Fetch `maven-metadata.xml` from public repos (Maven Central → Google Maven → Gradle Plugin
-Portal) and check whether `version` is present in the `<versions>` list. A failed
-metadata fetch means the check did not run, not that the version was not found.
-Note that this skips project-declared private repos and relocation detection.
+Respect offline and mirror settings. When public access is allowed, query the same
+single public repository as `/latest-version` for `maven-metadata.xml`. Check for the
+exact version under `versions`. A failed read leaves the check unknown. Report which
+repository answered and that this skips private repositories and relocation checks.

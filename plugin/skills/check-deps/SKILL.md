@@ -36,7 +36,7 @@ Alternatively, when you only need the declared list first:
 
 1. `scan_project_dependencies` → extract coordinates
 2. `compare_dependency_versions` with `{groupId, artifactId, currentVersion}` per entry
-3. `get_dependency_vulnerabilities` for versioned coordinates (optional)
+3. `get_dependency_vulnerabilities` for versioned coordinates in batches of at most 100 (optional)
 
 Do **not** hand-parse `maven-metadata.xml` or POST to OSV yourself while MCP tools work.
 
@@ -73,8 +73,9 @@ A question about a fix is not this naming rule. Call `compare_dependency_version
 
 When `resolvedBy: "gradle"` is present on the scan/audit result, versions are Gradle-resolved
 (effective versions from BOM/platform/constraints), not regex-guessed from build files.
-Absence of `resolvedBy` is not proof that Gradle resolution failed. A successful
-`audit_project_dependencies` result does not set `resolvedBy`.
+Read `resolvedBy` on each audit row. Separate `provenance` rows, including unused
+aliases, from dependencies selected by Gradle. Check `gradleErrors` and `notes`
+before describing coverage, even when the candidate and advisory checks succeeded.
 
 Catalog fallback is keyed off `gradleErrors` and the resolution-failure notes copied
 only when Gradle resolution produced no production runtime rows. Those notes are
@@ -93,12 +94,13 @@ A versionless row (no `currentVersion`, no lookup) has incomplete coverage. Repo
 **Terminal branch:** print "All dependencies up to date." only when the not-checked set is empty, the scan is complete, there are no relocations or incomplete checks, the upgrade list is empty, and there are no vulnerabilities in the requested checks. Then stop — do not continue to edit steps. Do not print that sentence while any not-checked row exists, even if `summary.upgradeable` is 0.
 
 **Vulnerabilities:** after upgrade tables, add a **Vulnerabilities** section for every entry
-with non-empty `vulnerabilities`. Use server fields (`id`, `severity`, `summary`,
-`fixedVersion`, `malicious`) — do not re-derive severity from a raw querybatch response.
+with non-empty `vulnerabilities`. Use `id`, `severity`, `fixedVersion` and `malicious`
+when available. Report missing details from `detailsUnavailable`. Fetch advisory
+summaries with `get_dependency_vulnerabilities` on the same pins only if needed.
 Sort CRITICAL → HIGH → MEDIUM → LOW → unknown. Omit the section when empty.
 
 Surface `warnings` and `repositoryErrors` when present. Compare and audit identify the exact listing on each candidate under `source.repository` and `source.alsoFoundIn`. Report `connectsThrough` separately when it differs. A declared proxy can have stale metadata. If `connectable: false`, keep the candidate visible, exclude it from automatic edits, and ask the user before any build edit. Never add a repository URL or public repository shorthand.
-Surface `deadRepositoryHints` from the scan/audit when present (e.g. `jcenter()`).
+Surface `deadRepositoryHints` from the scan when present (e.g. `jcenter()`).
 
 ## Step 3 — Confirmation
 
@@ -362,16 +364,16 @@ spotless violation, `requiresCompileSdk`, `requiresMinSdk`.
 ## Constraints and non-goals
 
 - Major version bumps require explicit per-entry confirmation.
-- Step 1 stays direct: `audit_project_dependencies` is first-level production dependencies, not the closure. The closure preview runs only after confirm, for the library batch, and is not a safety verdict.
+- Step 1 stays direct: `audit_project_dependencies` is first-level production dependencies, not the closure. The closure preview runs only after confirm, for the confirmed upgrades, including markers. It cannot certify safety.
 - The write hooks do not call `compare_upgrade_closure`. Do not add that call.
 - The server does not name a version. Name one only by the rule in Step 2. A known prerelease stays a candidate row. Do not treat omitted `stability` as stable.
-- Gradle resolution in step 1 needs `gradlew`. Maven projects are in scope: `audit_project_dependencies` still returns their rows, and the no-wrapper preview is one POM-graph call, or no call when the batch is larger or no library upgrade remains. The Gradle wrapper path stays on Gradle and does not fall back to the POM graph.
+- Gradle resolution in step 1 needs `gradlew`. Maven projects are in scope: `audit_project_dependencies` still returns their rows, and the no-wrapper preview is one POM-graph call, or no call when the batch is larger or no upgrade remains. The Gradle wrapper path stays on Gradle and does not fall back to the POM graph.
 
 ## Fallback (MCP unavailable only)
 
-If MCP tools cannot be called: Glob/Read build files, extract GAVs, fetch public
-`maven-metadata.xml` (Central / Google / Plugin Portal), classify versions, and optionally
-POST OSV `/v1/querybatch` then hydrate via `GET /v1/vulns/{id}`. State clearly that
+Read the declared GAVs from the build files. Respect offline and mirror settings.
+Follow the fallback in `/compare-dependency-versions` and, for requested OSV checks,
+`/dependency-vulnerabilities`. Leave plugin markers unverified. State clearly that
 project-private repos, plugin-marker→implementation resolution, and server-side cache are
 skipped. Do not reconstruct a closure diff on this path, and do not treat
 `mvn dependency:tree` or `./gradlew dependencies` as an OSV result.

@@ -21,7 +21,7 @@ scan.
 1. Parse `groupId`, `artifactId`, `version` for each dependency named by the user.
 
 2. Call **`get_dependency_vulnerabilities`** with:
-   - `dependencies`: `[{groupId, artifactId, version}, ...]` (capped at 100 items)
+   - `dependencies`: `[{groupId, artifactId, version}, ...]`. Split longer lists into batches of at most 100 for both the original check and fix verification.
    - optional `projectPath` — improves Gradle plugin-marker resolution (a marker
      coordinate like `{id}:{id}.gradle.plugin` is resolved to its real implementation GAV
      before querying OSV, since OSV indexes the implementation, not the marker)
@@ -64,6 +64,9 @@ Report a marker's `relocatedTo` separately from findings on its implementation. 
   use `/check-deps-vulnerabilities`, which resolves the project via `gradlew` first.
 
 ## Fallback (MCP unavailable only)
+
+Respect offline settings and configured service endpoints. If public access is
+disabled and no approved provider is available, mark the check incomplete and stop.
 
 POST the coordinates to `https://api.osv.dev/v1/querybatch`, then **hydrate** each unique
 returned id with `GET https://api.osv.dev/v1/vulns/{id}` before reporting

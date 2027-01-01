@@ -18,7 +18,8 @@ disallow list.
 ## Steps
 
 1. Parse root dependencies the user wants scanned — `groupId`, `artifactId`, `version`
-   (version required per entry; capped at 20 roots).
+   (version required per entry). Split more than 20 roots into separate calls
+   using the same policy. Shared transitives can appear in more than one result.
 
 2. Ask (if not already stated) which policy applies:
    - `projectLicense` — an SPDX id or license name; a **permissive** posture (or omitted
@@ -36,14 +37,17 @@ disallow list.
    license metadata is `review`, never a silent `ok` — present it as needing a human look,
    not as clean.
 
+   Report `partial`, `errors`, `notes` and `capabilityUnavailable` when present.
+   Missing roots or POMs limit any conclusion to the nodes that were checked.
+
 Match each `relocatedTo` to its original node or root. A verdict on the stub says nothing about the target's license. Follow the relocation procedure in `/latest-version` for each target.
 
 ## Known limitations
 
 This is a heuristic policy signal, not legal advice — say so when a violation is reported.
-Deps.dev package-metadata SPDX only; per-root graphs are resolved in isolation (same
-caveats as `/transitive-graph` and `/dependency-conflicts`); a compound SPDX expression
-(`A OR B`) or an operator beyond a single known id degrades to `review`.
+The server reads licenses from artifact POMs and resolves each root independently.
+See `/transitive-graph` for the limits of POM resolution. Report ambiguous license
+terms for human review.
 
 ## Constraints and non-goals
 
