@@ -66,7 +66,11 @@ def _project(scenario="upgrades", *, versions=None, module=server):
             return 200, b"<project/>"
         raise AssertionError(url)
 
-    with temp_project({"pom.xml": pom}) as root, patch.object(module, "_repo_http_get", side_effect=fetch):
+    # Host settings and Gradle init scripts must not rewrite either test
+    # repository. Both the attribution and the deterministic size depend on it.
+    with temp_project({"pom.xml": pom}) as root, patch.object(
+        module, "_load_mirrors", return_value=[],
+    ), patch.object(module, "_repo_http_get", side_effect=fetch):
         yield root
 
 
