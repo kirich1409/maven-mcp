@@ -1193,7 +1193,7 @@ class WorkflowContractTest(unittest.TestCase):
             target = _commit(repo, "release", path, "source")
             controller = _commit(repo, "controller", path, "trusted")
             _git(repo, "branch", "release-control/2.0.0")
-            _commit(repo, "restore", path, "source")
+            restored = _commit(repo, "restore", path, "source")
             _git(repo, "checkout", "-q", "--detach", target)
             _git(repo, "remote", "add", "origin", str(repo))
             # Run the real step with the two pinned commits mapped into the test history.
@@ -1212,6 +1212,10 @@ class WorkflowContractTest(unittest.TestCase):
                     ["bash", "-c", step], env={**env, **changes}, cwd=repo, capture_output=True, check=False,
                 ).returncode
 
+            def refuse(**changes: str) -> None:
+                self.assertNotEqual(stage(**changes), 0)
+                self.assertFalse(staged.exists())
+
             self.assertEqual(stage(), 0)
             self.assertEqual(staged.read_text(), "trusted")
             self.assertEqual(stage(GITHUB_REF="refs/heads/main"), 0)
@@ -1222,11 +1226,29 @@ class WorkflowContractTest(unittest.TestCase):
                 ("VERSION", "2.0.1"), ("SHA", controller), ("GITHUB_REPOSITORY", "other/maven-mcp"),
             ):
                 with self.subTest(name=name):
-                    self.assertNotEqual(stage(**{name: value}), 0)
-                    self.assertFalse(staged.exists())
-            _git(repo, "branch", "-f", "release-control/2.0.0", "develop")
-            self.assertNotEqual(stage(), 0)
-            self.assertFalse(staged.exists())
+                    refuse(**{name: value})
+
+            with self.subTest("stale dispatch"):
+                _git(repo, "branch", "-f", "release-control/2.0.0", restored)
+                refuse()
+            with self.subTest("tip matches dispatch but its parent is not the release"):
+                refuse(GITHUB_SHA=restored, GITHUB_WORKFLOW_SHA=restored)
+            _git(repo, "branch", "-f", "release-control/2.0.0", controller)
+            with self.subTest("wrong checkout"):
+                _git(repo, "checkout", "-q", "--detach", base)
+                refuse()
+            _git(repo, "checkout", "-q", "--detach", target)
+            with self.subTest("controller outside develop"):
+                _git(repo, "branch", "-f", "develop", target)
+                refuse()
+            _git(repo, "branch", "-f", "develop", restored)
+            with self.subTest("unexpected main"):
+                _git(repo, "branch", "-f", "main", controller)
+                refuse()
+            with self.subTest("resume after main already advanced"):
+                _git(repo, "branch", "-f", "main", target)
+                self.assertEqual(stage(), 0)
+                self.assertEqual(staged.read_text(), "trusted")
 
     def test_guard_authenticates_only_github_reads(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
