@@ -145,6 +145,8 @@ A Maven management key includes group, artifact, type and classifier. Scan and a
 
 For example, when `app/pom.xml` omits a dependency version and `parent/pom.xml` manages it at `1.4`, the scan reports `version: null`, `effectiveVersion: "1.4"` and `managedBy` with `kind: "pom"` and `file: "parent/pom.xml"`. A published parent is identified by its coordinates. For an import, `managedBy.kind` is `bom` and the coordinates identify the imported BOM. The audit uses `1.4` as `currentVersion` for that module and carries the same management fields. Check each module separately before suggesting an edit.
 
+Both the scan and the audit can return `gradleErrors` and `notes` even without `partial: true`. Inspect them before drawing conclusions about project coverage. A failed runtime resolution can leave only catalog declarations. The scan's top-level `resolvedBy: "gradle"` means Gradle resolved at least one production dependency. Check the individual rows to identify which ones.
+
 ### `audit_project_dependencies`
 
 Goal: one report on the dependencies the project already has. Available updates are part of that report. The vulnerability, license, and health facts are about the pinned version, not about a version the server picked.
@@ -156,6 +158,10 @@ Each dependency carries the pin (`currentVersion`, `currentLine`, `currentStabil
 For Gradle plugin markers, `currentVersion` and `candidates` stay on the marker. OSV checks the pinned `resolvedImplementation`. An unknown implementation leaves the vulnerability check incomplete, including in `onlyIssues` mode.
 
 Both response modes summarize the full scanned set. `summary.incomplete` counts rows with at least one gap. `summary.incompleteChecks` counts individual gaps. `summary.advisoriesWithoutDetails` counts findings with missing details, once per reported dependency and advisory. The same row can contribute to `vulnerable` and `incomplete`. `summary.disabledChecks` lists checks the caller excluded. With `onlyIssues: true`, `summary.withIssues` counts each retained row once and `summary.clean` counts the others. Clean covers only the requested checks. Do not add `upgradeable`, `vulnerable` and `incomplete` together because the same row can contribute to all three.
+
+A failed version lookup has an `error` on the dependency and omits `candidates`. An advisory can still be present for that pin. The audit returns a compact finding with `id`, `malicious`, `severity`, `fixedVersion` and, when needed, `detailsUnavailable`. For advisory summaries, send batches of at most 100 pins to `get_dependency_vulnerabilities`.
+
+With `includeLicenses: true`, read `signals` on the dependency, `licenses.dependencies` for the individual observations, and `licenses.summary` for category counts and SPDX identifiers. With at least two license rows, `newLicenseCategories` lists categories appearing only once in the audit.
 
 ### `detect_dependency_conflicts`
 

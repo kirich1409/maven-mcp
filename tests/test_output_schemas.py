@@ -697,6 +697,21 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
                 args["includeVulnerabilities"] = False
             return handler(args)
 
+    def _failed_gradle_response(self, handler):
+        files = {
+            "gradle/libs.versions.toml": '[libraries]\nlib = { module = "g:lib", version = "1" }\n',
+            "build.gradle.kts": "",
+        }
+        with temp_project(files) as root, mock_gradle_resolve(
+            [], errors=["Gradle init-script invocation exited with code 1"],
+            notes=["All Gradle dependency tasks failed."],
+        ), unittest.mock.patch.object(server, "fetch_metadata", side_effect=ValueError("lookup failed")):
+            write_fake_gradlew(root)
+            args = {"projectPath": root}
+            if handler is server.handle_audit_project_dependencies:
+                args["includeVulnerabilities"] = False
+            return handler(args)
+
     def _managed_response(self, handler):
         def managed(artifact, kind=""):
             return (
@@ -783,6 +798,7 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
 
     def test_scan_project_dependencies(self):
         gradle = self._gradle_response(server.handle_scan_project_dependencies)
+        failed = self._failed_gradle_response(server.handle_scan_project_dependencies)
         managed = self._managed_response(server.handle_scan_project_dependencies)
         pom = (
             "<project><profiles><profile><id>ci</id></profile></profiles>"
@@ -803,7 +819,7 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
         with temp_project({"pom.xml": pom}) as root, unittest.mock.patch.object(
             server, "build_resolution_context", return_value=empty_ctx()
         ), unittest.mock.patch.object(server, "locate_pom", side_effect=server.fetch_pom):
-            out = self._dispatch("scan_project_dependencies", {"projectPath": root}, other_responses=[gradle, managed])
+            out = self._dispatch("scan_project_dependencies", {"projectPath": root}, other_responses=[gradle, managed, failed])
         self.assertEqual(out["buildSystem"], "maven")
         self.assertEqual(out["dependencies"][0]["artifactId"], "lib")
 
@@ -942,6 +958,8 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
 
     def test_audit_project_dependencies(self):
         gradle = self._gradle_response(server.handle_audit_project_dependencies)
+        failed = self._failed_gradle_response(server.handle_audit_project_dependencies)
+        self.assertEqual(failed["dependencies"][0]["error"], "lookup failed")
         managed = self._managed_response(server.handle_audit_project_dependencies)
         pom = (
             "<project>"
@@ -1008,7 +1026,7 @@ class RealHandlerOutputSchemaTest(unittest.TestCase):
             )
             out = self._dispatch("audit_project_dependencies", {
                 "projectPath": root, "onlyIssues": True, "includeLicenses": True,
-            }, other_responses=[gradle, managed])
+            }, other_responses=[gradle, managed, failed])
         self.assertEqual(out["summary"]["total"], 2)
         self.assertEqual(out["dependencies"][1]["resolvedImplementation"]["version"], "8")
         self.assertEqual(out["summary"]["incompleteChecks"], 2)

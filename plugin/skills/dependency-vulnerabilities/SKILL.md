@@ -21,7 +21,7 @@ scan.
 1. Parse `groupId`, `artifactId`, `version` for each dependency named by the user.
 
 2. Call **`get_dependency_vulnerabilities`** with:
-   - `dependencies`: `[{groupId, artifactId, version}, ...]` (capped at 100 items)
+   - `dependencies`: `[{groupId, artifactId, version}, ...]`. Split longer lists into batches of at most 100 for both the original check and fix verification.
    - optional `projectPath` — improves Gradle plugin-marker resolution (a marker
      coordinate like `{id}:{id}.gradle.plugin` is resolved to its real implementation GAV
      before querying OSV, since OSV indexes the implementation, not the marker)

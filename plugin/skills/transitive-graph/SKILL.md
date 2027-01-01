@@ -17,7 +17,7 @@ Fetch the resolved transitive dependency graph for one Maven GAV from its POM.
 1. Parse `groupId`, `artifactId`, `version` (all required — this tool needs one specific,
    already-known version; there is no "latest" shortcut).
 
-2. Call **`get_transitive_graph`** with `groupId`, `artifactId`, `version`.
+2. Call **`get_transitive_graph`** with `groupId`, `artifactId`, `version`. Supply the project's `projectPath` to use its repositories. The default is the working directory.
 
 3. Present the result:
    - `nodes` — every `{groupId, artifactId, version}` in the graph

@@ -31,6 +31,8 @@ version-freshness or vulnerability checking.
    possible declarations or say none matched. Keep `resolvedBy: "provenance"` rows,
    including unused aliases, separate from the versions selected by Gradle.
    Use the reported build file even when its directory differs from the module name.
+   Surface `gradleErrors` and `notes` even when `partial` is absent. If the wrapper
+   failed, a list of catalog entries alone cannot establish runtime coverage.
    Gradle can apply a constraint to a transitive dependency. A constraint alone
    does not put that dependency in the direct inventory.
 

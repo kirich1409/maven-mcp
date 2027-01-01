@@ -109,6 +109,9 @@ class MigrationTest(unittest.TestCase):
                         self.assertEqual(payload, json.loads(stdio["result"]["content"][0]["text"]))
                         self.assertEqual(payload, current[scenario][name])
                         row, = payload[key]
+                        properties = self.tools[name]["outputSchema"]["properties"]
+                        self.assertFalse(payload.keys() - properties.keys())
+                        self.assertFalse(row.keys() - properties[key]["items"]["properties"].keys())
                         previous, = old[scenario][name][key]
                         self.assertEqual(row["currentVersion"], previous["currentVersion"])
                         self.assertTrue({"latestVersion", "upgradeType", "upgradeAvailable",

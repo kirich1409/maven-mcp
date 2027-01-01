@@ -105,8 +105,11 @@ These are measurements for the [test project](../tests/test_migration_2.py). A p
 
 Read `mavenIssues` when Maven modules, parent POMs, imported BOMs or version expressions cannot be resolved. The built-in reader handles a subset of Maven models. It does not evaluate arbitrary profile activation. Allow a null declared `version` in a scan. Use `effectiveVersion` and `managedBy` when available. For Gradle, keep the selected version separate from the requested version, inspect each usage and avoid choosing an edit location when `sourceAmbiguous` is set.
 
+Read `gradleErrors` and `notes` on scans and audits even if `partial` is absent. A catalog lookup can succeed when Gradle did not resolve a single runtime configuration. Separate `resolvedBy: "provenance"` rows from selected dependencies. The audit's `summary.incomplete` counts checks on returned rows. It cannot count dependencies missing from a failed scan.
+
 ## Graph clients
 
+- Pass `projectPath` to `get_transitive_graph` and `get_vulnerability_paths` when checking another project. Both tools resolve published POMs. `check_license_compliance` now reads per-node licenses from those POMs. This can change the verdict for a license previously reported by deps.dev.
 - Replace `graphSource: "depsdev"` with `"pom"` in `compare_upgrade_closure`. The POM mode accepts one upgrade per call. Leave the option unset to choose the Gradle wrapper when available. The response identifies the selected graph source. A published POM graph cannot reproduce every choice made by a build.
 - Stop reading `get_transitive_graph.graphError`. Check `partial`, `truncated`, `error`, `nodeErrors`, `notes` and `capabilityUnavailable` for gaps in a graph.
 - Parse `get_vulnerability_paths.vulnerabilityPaths[].vulnerableNode` as a coordinate object with `groupId`, `artifactId` and `version`. The 1.1.0 schema described a string.

@@ -36,7 +36,7 @@ Alternatively, when you only need the declared list first:
 
 1. `scan_project_dependencies` → extract coordinates
 2. `compare_dependency_versions` with `{groupId, artifactId, currentVersion}` per entry
-3. `get_dependency_vulnerabilities` for versioned coordinates (optional)
+3. `get_dependency_vulnerabilities` for versioned coordinates in batches of at most 100 (optional)
 
 Do **not** hand-parse `maven-metadata.xml` or POST to OSV yourself while MCP tools work.
 
@@ -73,8 +73,9 @@ A question about a fix is not this naming rule. Call `compare_dependency_version
 
 When `resolvedBy: "gradle"` is present on the scan/audit result, versions are Gradle-resolved
 (effective versions from BOM/platform/constraints), not regex-guessed from build files.
-Absence of `resolvedBy` is not proof that Gradle resolution failed. A successful
-`audit_project_dependencies` result does not set `resolvedBy`.
+Read `resolvedBy` on each audit row. Separate `provenance` rows, including unused
+aliases, from dependencies selected by Gradle. Check `gradleErrors` and `notes`
+before describing coverage, even when the candidate and advisory checks succeeded.
 
 Catalog fallback is keyed off `gradleErrors` and the resolution-failure notes copied
 only when Gradle resolution produced no production runtime rows. Those notes are
@@ -93,12 +94,13 @@ A versionless row (no `currentVersion`, no lookup) has incomplete coverage. Repo
 **Terminal branch:** print "All dependencies up to date." only when the not-checked set is empty, the scan is complete, there are no relocations or incomplete checks, the upgrade list is empty, and there are no vulnerabilities in the requested checks. Then stop — do not continue to edit steps. Do not print that sentence while any not-checked row exists, even if `summary.upgradeable` is 0.
 
 **Vulnerabilities:** after upgrade tables, add a **Vulnerabilities** section for every entry
-with non-empty `vulnerabilities`. Use server fields (`id`, `severity`, `summary`,
-`fixedVersion`, `malicious`) — do not re-derive severity from a raw querybatch response.
+with non-empty `vulnerabilities`. Use `id`, `severity`, `fixedVersion` and `malicious`
+when available. Report missing details from `detailsUnavailable`. Fetch advisory
+summaries with `get_dependency_vulnerabilities` on the same pins only if needed.
 Sort CRITICAL → HIGH → MEDIUM → LOW → unknown. Omit the section when empty.
 
 Surface `warnings` and `repositoryErrors` when present. Compare and audit identify the exact listing on each candidate under `source.repository` and `source.alsoFoundIn`. Report `connectsThrough` separately when it differs. A declared proxy can have stale metadata. If `connectable: false`, keep the candidate visible, exclude it from automatic edits, and ask the user before any build edit. Never add a repository URL or public repository shorthand.
-Surface `deadRepositoryHints` from the scan/audit when present (e.g. `jcenter()`).
+Surface `deadRepositoryHints` from the scan when present (e.g. `jcenter()`).
 
 ## Step 3 — Confirmation
 
