@@ -15,7 +15,7 @@ import tarfile
 import tempfile
 import unittest
 import zipfile
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -165,13 +165,19 @@ def _make_sdist(
     server: bytes = b"print('ok')\n",
     matrix: bytes = b"matrix-bytes",
     extra: dict[str, bytes] | None = None,
+    omit: str | None = None,
 ) -> None:
     root_name = f"maven_mcp-{version}"
     payload = {
         f"{root_name}/PKG-INFO": f"Metadata-Version: 2.1\nVersion: {version}\n".encode(),
+        f"{root_name}/LICENSE": b"MIT\n",
+        f"{root_name}/README.md": b"Hello release wheel.\n",
+        f"{root_name}/pyproject.toml": PYPROJECT.replace("1.2.0", version).encode(),
         f"{root_name}/plugin/server/server.py": server,
         f"{root_name}/plugin/server/compat-matrices.json": matrix,
     }
+    if omit:
+        del payload[f"{root_name}/{omit}"]
     if extra:
         payload.update(extra)
     with tarfile.open(path, "w:gz") as archive:
@@ -628,8 +634,35 @@ class VersionTest(unittest.TestCase):
 
     def test_candidate_tags_sort_before_stable(self) -> None:
         tags = [rg.TagRef(name, SHA) for name in ("v2.0.0-RC2", "v2.0.0-RC10", "v1.1.0")]
-        self.assertEqual(rg.select_vprev(tags, lambda _s: True), "v2.0.0-RC10")
-        self.assertEqual(rg.select_vprev([*tags, rg.TagRef("v2.0.0", SHA)], lambda _s: True), "v2.0.0")
+        tags.append(rg.TagRef("v2.0.0", SHA))
+        for target, previous in (
+            ("2.0.1", "v2.0.0"), ("2.0.0", "v2.0.0-RC10"),
+            ("2.0.0-RC10", "v2.0.0-RC2"), ("2.0.0-RC2", "v1.1.0"),
+            ("1.1.0", None),
+        ):
+            self.assertEqual(rg.select_vprev(tags, lambda _s: True, target), previous)
+
+    def test_newer_candidate_blocks_only_fresh_publication_on_its_line(self) -> None:
+        tags = rg.parse_ls_remote_tags(
+            f"{OTHER}\trefs/tags/v2.0.0-RC10\n{SHA}\trefs/tags/v2.0.0-RC10^{{}}\n"
+            f"{OTHER}\trefs/tags/v2.0.0-RC50-test\n{OTHER}\trefs/tags/v3.0.0-RC99\n"
+        )
+        self.assertEqual(_class(_facts(version="2.0.0-RC2", candidate_tags=tags)), "conflict")
+        for version in ("2.0.0-RC11", "2.0.1-RC1", "2.0.0"):
+            self.assertEqual(_class(_facts(version=version, candidate_tags=tags)), "publish")
+        for name in ("v2.0.0-RC", "v2.0.0-RC09", "v2.0.0-RCstable", "v2.0.0-RC9-hotfix",
+                     "v2.0.0-RC9/notes", "v2.0.0-RC9.1", "maven-mcp--v2.0.0-RC9"):
+            self.assertFalse(rg.newer_candidate_exists("2.0.0-RC2", [rg.TagRef(name, OTHER)]), name)
+        existing = _facts(
+            version="2.0.0-RC2", candidate_tags=tags, pypi_status=200,
+            pypi_body=_pypi("2.0.0rc2"), tag_object_sha=SHA,
+        )
+        self.assertEqual(_class(existing), "repair-github")
+        existing.release_exists = True
+        self.assertEqual(_class(existing), "noop")
+        with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1)):
+            with self.assertRaisesRegex(rg.GuardError, "ls-remote"):
+                rg.remote_tags()
 
     def test_candidate_build_matches_the_checked_sources(self) -> None:
         # Run the real backend in a scratch tree, including a file outside
@@ -673,6 +706,19 @@ class VersionTest(unittest.TestCase):
             with self.assertRaises(rg.GuardError):
                 rg.inspect_dist(dist, "2.0.0-RC1", *args)
 
+    def test_sdist_requires_a_complete_project_under_one_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "candidate.tar.gz"
+            for name in ("README.md", "LICENSE", "pyproject.toml", "PKG-INFO",
+                         "plugin/server/server.py", "plugin/server/compat-matrices.json"):
+                with self.subTest(name=name):
+                    _make_sdist(path, version="2.0.0rc1", omit=name)
+                    with self.assertRaisesRegex(rg.GuardError, "sdist-member"):
+                        rg.inspect_sdist(path, "2.0.0-RC1", b"matrix-bytes", b"print('ok')\n")
+            _make_sdist(path, version="2.0.0rc1", omit="README.md", extra={"other/README.md": b"x"})
+            with self.assertRaisesRegex(rg.GuardError, "sdist-member"):
+                rg.inspect_sdist(path, "2.0.0-RC1", b"matrix-bytes", b"print('ok')\n")
+
 
 class VprevTest(unittest.TestCase):
     def test_ignores_non_ancestor_and_non_version_names(self) -> None:
@@ -703,7 +749,7 @@ class VprevTest(unittest.TestCase):
                 rg.TagRef("v1.2", base),
                 rg.TagRef("not-a-release", base),
             ]
-            self.assertEqual(rg.select_vprev(tags, is_anc), "v1.4.0")
+            self.assertEqual(rg.select_vprev(tags, is_anc, "10.0.0"), "v1.4.0")
             self.assertFalse(is_anc(side))
             self.assertTrue(is_anc(base))
 
@@ -816,6 +862,29 @@ class WheelTest(unittest.TestCase):
 
 
 class PromoteTest(unittest.TestCase):
+    def test_candidate_repair_skips_the_target_tag_and_later_tags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            repo = Path(tmp)
+            _init_repo(repo)
+            previous = _commit(repo, "previous")
+            sha = _commit(repo, "release", body="change\n")
+            tags = [
+                rg.TagRef("v2.0.0-RC1", previous), rg.TagRef("v2.0.0-RC2", sha),
+                rg.TagRef("v2.0.0-RC10", sha),
+            ]
+            args = argparse.Namespace(repo=tmp, body_out=str(repo / "notes.md"))
+            env = {"SHA": sha, "VERSION": "2.0.0-RC2", "CLASS": "repair-github",
+                   "TAG_OBJECT_SHA": sha, "RELEASE_EXISTS": "false"}
+            with patch.dict(os.environ, env), patch.object(rg, "remote_tags", return_value=tags):
+                self.assertEqual(rg.cmd_promote(args), 0)
+                notes = Path(args.body_out).read_text(encoding="utf-8")
+                self.assertIn("compare/v2.0.0-RC1...v2.0.0-RC2", notes)
+                self.assertIn(" release\n", notes)
+                os.environ.update(CLASS="publish", TAG_OBJECT_SHA="")
+                with redirect_stderr(io.StringIO()) as log:
+                    self.assertEqual(rg.cmd_promote(args), 1)
+                    self.assertIn("newer-candidate", log.getvalue())
+
     def _plan(self, **overrides: object) -> rg.PromotePlan:
         values = {
             "klass": "publish",
@@ -1089,6 +1158,30 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertIn("GITHUB_TOKEN: ${{ github.token }}", workflow)
         self.assertLess(workflow.index("reason: prerelease-main"), workflow.index("gh api --method PATCH"))
         self.assertEqual(workflow.count("maven-mcp/${VERSION/-RC/rc}/json"), 2)
+        self.assertEqual(workflow.count("release-listed"), 2)
+        self.assertLess(workflow.index("release-listed"), workflow.index("release_exists=true"))
+        self.assertLess(workflow.rindex("release-listed"), workflow.rindex("release_exists=true"))
+
+    def test_candidate_requires_a_prerelease_in_both_github_responses(self) -> None:
+        tag = "v2.0.0-RC2"
+        correct = {"tag_name": tag, "prerelease": True}
+        other = {"tag_name": "v1.1.0", "prerelease": False}
+        with tempfile.TemporaryDirectory() as tmp, redirect_stderr(io.StringIO()):
+            path = Path(tmp) / "response.json"
+            args = argparse.Namespace(tag=tag, body=str(path))
+
+            def listed(response: object) -> int:
+                path.write_text(json.dumps(response), encoding="utf-8")
+                return rg.cmd_release_listed(args)
+
+            self.assertEqual(listed(correct), 0)
+            self.assertEqual(listed([[other], [{**correct, "draft": True}]]), 0)
+            self.assertEqual(listed([[other]]), 1)
+            for wrong in ({"tag_name": tag}, {"tag_name": tag, "prerelease": False},
+                          {"tag_name": tag, "prerelease": "true"}):
+                self.assertEqual(listed(wrong), 2)
+                self.assertEqual(listed([[other], [wrong]]), 2)
+                self.assertEqual(listed([[correct], [wrong]]), 2)
 
     def test_release_tag_present_includes_drafts_and_pages(self) -> None:
         tag = "v1.2.0"

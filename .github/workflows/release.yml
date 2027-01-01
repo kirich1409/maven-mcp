@@ -156,6 +156,9 @@ jobs:
           }
           release_exists=false
           if [ "$release_status" = "200" ]; then
+            env -u GITHUB_TOKEN -u GH_TOKEN python3 "${RUNNER_TEMP}/release_guard.py" release-listed \
+              --tag "v${VERSION}" \
+              --body "${RUNNER_TEMP}/release.json"
             release_exists=true
           elif [ "$release_status" != "404" ]; then
             echo "reason: release-get" >&2

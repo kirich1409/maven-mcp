@@ -45,7 +45,7 @@ class ProjectVersionTest(unittest.TestCase):
         text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         project = text.split("[project]", 1)[1].split("\n[", 1)[0]
         self.assertIn('version = "%s"' % version, project)
-        self.assertRegex(version, r"^[0-9]+\.[0-9]+\.[0-9]+$")
+        self.assertRegex(version, r"^[0-9]+\.[0-9]+\.[0-9]+(?:rc[1-9][0-9]*)?$")
 
     def test_wheel_metadata_assertion_is_not_a_hardcoded_version(self):
         source = (ROOT / "tests" / "test_wheel.py").read_text(encoding="utf-8")
