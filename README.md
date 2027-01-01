@@ -14,7 +14,7 @@ Version lookups query the build's declared repositories and one trusted public r
 
 ### Tools
 
-Upgrading from 1.1.0? Review [repository access and client changes](docs/migration-2.0.md) before upgrading. Compare [1.1 responses](docs/examples/migration-1.1.0.json) and [2.0 responses](docs/examples/migration-2.0.0.json) for the same project.
+Upgrading from 1.1.0? Review the [upgrade steps](#upgrade-from-110-to-200) and compare [1.1.0 responses](docs/examples/migration-1.1.0.json) and [2.0.0 responses](docs/examples/migration-2.0.0.json) for the same project.
 
 | Tool | Description |
 |------|-------------|
@@ -107,20 +107,21 @@ Cache location, private-repo credentials, mirrors, TLS, and the rest of the vari
 
 ## Installation
 
-### Test 2.0.0-RC1
+### Upgrade from 1.1.0 to 2.0.0
 
-Read the [release notes](docs/releases/v2.0.0-RC1.md) and [migration guide](docs/migration-2.0.md) first, especially if your build uses private coordinates. Refresh your client's tool list when switching versions.
+**Review private repository access first.** Version lookups can send private coordinates to a public repository even when an internal repository responds. `MAVEN_MCP_PUBLIC_FALLBACK=0` no longer prevents this. Set `MAVEN_MCP_OFFLINE=1` before starting the server to block direct queries to the default public hosts. The server can still query declared repositories. See [closed network configuration](docs/configuration.md#closed-network).
 
-For a test build, open the matching [develop CI run](https://github.com/kirich1409/maven-mcp/actions/workflows/ci.yml?query=branch%3Adevelop+event%3Apush), sign in and download the `maven-mcp-2.0.0-RC1-<commit>` artifact. Extract it and check that `COMMIT` matches the run. From that directory, verify the files and start the standalone server.
+2.0.0 requires Python 3.9 or later and changes several tool schemas. Read the [release notes](docs/releases/v2.0.0.md) and [migration guide](docs/migration-2.0.md). If you use the plugin, update it as a unit so the server and skills stay in sync.
+
+To run the standalone server over stdio once 2.0.0 is available on PyPI, pin the exact version with `uvx`.
 
 ```sh
-sha256sum -c SHA256SUMS
-uvx --from ./maven_mcp-2.0.0rc1-py3-none-any.whl maven-mcp
+uvx --from maven-mcp==2.0.0 maven-mcp
 ```
 
-On macOS, use `shasum -a 256 -c SHA256SUMS`. To test the skills and hooks, extract the source ZIP and use the [local plugin setup](#local-path-development). The server can also run from the source directory with `python3 plugin/server/server.py`.
+In the [MCP client examples](#use-with-any-mcp-client), keep `uvx` as the command and set `args` to `["--from", "maven-mcp==2.0.0", "maven-mcp"]` for the same pin. From a 2.0.0 source checkout, use `python3 plugin/server/server.py` or the [local plugin setup](#local-path-development).
 
-After this candidate is published on PyPI, opt in with `uvx --from maven-mcp==2.0.0rc1 maven-mcp`. Marketplace installs and updates follow `main` and will receive RC1 when the Release App advances that branch. GitHub Latest stays on the stable release.
+Reconnect your MCP client and refresh `tools/list`. Custom clients must handle multiple upgrade candidates and distinguish incomplete checks from empty results.
 
 ### Claude Code (marketplace)
 
@@ -174,7 +175,7 @@ npm, Homebrew, and an MCPB bundle are not install channels. Non-plugin clients u
 
 ## Use with any MCP client
 
-Codex, Cursor, Claude Desktop, Gemini CLI, and Kimi run the published console script. The command is `uvx maven-mcp` (distribution name `maven-mcp`).
+Codex, Cursor, Claude Desktop, Gemini CLI, and Kimi can run the console script with `uvx maven-mcp` (distribution name `maven-mcp`).
 
 - **Kimi Code** — `~/.kimi-code/mcp.json` (user-level) or `.kimi-code/mcp.json` (project-level):
 
@@ -242,7 +243,7 @@ python3 -m unittest discover -s tests
 python3 scripts/check-versions.py
 ```
 
-Contribution branches come from `develop`, and the contract for coding agents is [AGENTS.md](AGENTS.md). A release is a dispatch of Release on `main`, described in [AGENTS.md](AGENTS.md).
+Contribution branches come from `develop`. See [AGENTS.md](AGENTS.md) for contribution and release guidelines.
 
 ## License
 
